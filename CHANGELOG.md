@@ -5,6 +5,22 @@ All notable changes to PKCrypt are documented here. This project follows
 
 ## [Unreleased]
 
+### Added (post-quantum)
+
+- **Post-quantum hybrid encryption** (X25519 + ML-KEM-768, NIST FIPS 203) in
+  Python and C++. `pkcrypt pq-pubkey <ed25519 private key>` writes a one-line
+  `.pqpub` public key. Files encrypted to it use the new `PKCRYPT\x04`
+  container and need both key exchanges broken to be read. The recipient
+  decrypts with the same OpenSSH private key; the ML-KEM-768 keypair is derived
+  from the Ed25519 seed with HKDF-SHA256. Requires `cryptography` with ML-KEM
+  (tested with 49.0) and, for C++, OpenSSL 3.5 or later.
+- **Quantum-safety warning:** `pkcrypt encrypt` to a plain Ed25519 or RSA key
+  prints a warning on stderr that the file is not quantum-safe, and says how to
+  get a `.pqpub` key.
+- **Tests:** `tests/test_hybrid.py` covers known-answer vectors for the key
+  derivation, round trips, wrong-key and header-tamper rejection, the CLI, and
+  C++ / Python interop in every direction.
+
 ### Changed
 
 - **Licensed under the Apache License 2.0.** Includes an explicit patent

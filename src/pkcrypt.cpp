@@ -8,6 +8,7 @@
 //
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -26,6 +27,7 @@
 #include "pkcrypt/crypto.h"
 #include "pkcrypt/fileio.h"
 #include "pkcrypt/archive.h"
+#include "pkcrypt/base64.h"
 
 using namespace pkcrypt;
 
@@ -47,6 +49,7 @@ void usage(const char* prog) {
         << "  " << prog << " encrypt [--skip-large] <recipient_pubkey> <file|folder> [out.pkcrypt]\n"
         << "  " << prog << " decrypt [--salvage] <private_key> <file.pkcrypt> [out]\n"
         << "  " << prog << " decrypt --passphrase [--salvage] <private_key> <file.pkcrypt> [out]\n"
+        << "  " << prog << " pq-pubkey [--passphrase] <ed25519_private_key> [out.pqpub]\n"
         << "  " << prog << " version\n\n"
         << "EXAMPLES\n"
         << "  # Encrypt a file for someone using only their public key:\n"
@@ -57,6 +60,12 @@ void usage(const char* prog) {
         << "  # and recreated as a folder when decrypted:\n"
         << "  " << prog << " encrypt alice_id_ed25519.pub photos/\n"
         << "  " << prog << " decrypt ~/.ssh/id_ed25519 photos.pkcrypt\n\n"
+        << "POST-QUANTUM (hybrid X25519 + ML-KEM-768, NIST FIPS 203)\n"
+        << "  Ed25519 and RSA alone can be broken by a future quantum computer. The\n"
+        << "  recipient runs this once and shares the .pqpub file instead of .pub:\n"
+        << "  " << prog << " pq-pubkey ~/.ssh/id_ed25519      # -> ~/.ssh/id_ed25519.pqpub\n"
+        << "  " << prog << " encrypt alice_id_ed25519.pqpub secrets.tgz\n"
+        << "  Decrypting uses the same Ed25519 private key as before.\n\n"
         << "SKIP LARGE\n"
         << "  A folder is packed as a ZIP, which holds files up to 4 GiB (ZIP64 is not\n"
         << "  supported yet). encrypt --skip-large leaves larger files out instead of\n"
@@ -165,7 +174,43 @@ std::string container_kind_of(const std::string& path) {
     if (f.gcount() < 8) return "";
     if (std::memcmp(magic, "PKCRYPT\x02", 8) == 0) return "ed25519";
     if (std::memcmp(magic, "PKCRYPT\x03", 8) == 0) return "rsa";
+    if (std::memcmp(magic, "PKCRYPT\x04", 8) == 0) return "hybrid";
     return "";
+}
+
+// A post-quantum hybrid public key file: "pkcrypt-hybrid-v1 <base64> [comment]"
+// holding the Ed25519 public key (32 bytes) || ML-KEM-768 encapsulation key.
+struct HybridPublicKey {
+    unsigned char ed25519_public[32];
+    unsigned char mlkem_public[MLKEM768_EK_BYTES];
+};
+
+bool parse_hybrid_public_key_file(const std::string& path, HybridPublicKey& key,
+                                  std::string& error) {
+    std::ifstream f(path);
+    std::string type, b64;
+    std::vector<unsigned char> blob;
+    if (!(f >> type >> b64) || type != HYBRID_PUBKEY_TYPE || !base64_decode(b64, blob) ||
+        blob.size() != HYBRID_PUBLIC_BYTES) {
+        error = "could not parse hybrid public key '" + path + "': corrupt or truncated";
+        return false;
+    }
+    std::memcpy(key.ed25519_public, blob.data(), 32);
+    std::memcpy(key.mlkem_public, blob.data() + 32, MLKEM768_EK_BYTES);
+    return true;
+}
+
+// The comment of an OpenSSH .pub file (third field), or "".
+std::string ssh_comment(const std::string& pub_path) {
+    std::ifstream f(pub_path);
+    std::string type, b64, comment;
+    if (!(f >> type >> b64)) return "";
+    std::getline(f, comment);
+    const auto start = comment.find_first_not_of(" \t");
+    if (start == std::string::npos) return "";
+    comment = comment.substr(start);
+    while (!comment.empty() && (comment.back() == '\r' || comment.back() == ' ')) comment.pop_back();
+    return comment;
 }
 
 // "5.7 GB" style (decimal units, like Finder).
@@ -178,6 +223,21 @@ std::string human_size(uint64_t n) {
     char buf[32];
     std::snprintf(buf, sizeof buf, "%.1f %s", v, units[u]);
     return buf;
+}
+
+// Every recipient key type PKCrypt supports (X25519 ECDH, RSA-OAEP) falls to Shor's
+// algorithm, so say so each time. Keep the wording identical to the Python CLI.
+void warn_not_quantum_safe(bool rsa) {
+    std::cerr << "warning: this file's key is protected with "
+              << (rsa ? "RSA-OAEP" : "X25519 elliptic-curve")
+              << " key exchange, which is NOT quantum-safe.\n"
+                 "warning: a future quantum computer could recover the key from a copy of "
+                 "the .pkcrypt file made today.\n"
+              << (rsa ? "warning: for post-quantum protection, ask the recipient for an "
+                        "Ed25519 key and its .pqpub file.\n"
+                      : "warning: for post-quantum protection, ask the recipient to run "
+                        "'pkcrypt pq-pubkey <private key>' and send\n"
+                        "warning: you the .pqpub file, then encrypt to that instead.\n");
 }
 
 int cmd_encrypt(std::vector<std::string> args) {
@@ -201,6 +261,7 @@ int cmd_encrypt(std::vector<std::string> args) {
     // Sniff the recipient key type from the first whitespace token.
     std::string type = first_token(pub_path);
     const bool rsa = (type == "ssh-rsa");
+    const bool hybrid = (type == HYBRID_PUBKEY_TYPE);
 
     std::string error;
     AtomicFile out;
@@ -213,9 +274,22 @@ int cmd_encrypt(std::vector<std::string> args) {
         return ::fstat(f.fd(), &own_st) == 0 ? &own_st : nullptr;
     };
 
-    if (rsa) {
+    if (hybrid) {
+        HybridPublicKey key;
+        if (!parse_hybrid_public_key_file(pub_path, key, error)) {
+            std::cerr << "error: " << display_safe(error) << "\n";
+            return RC_USAGE;
+        }
+        HybridStreamEncryptor enc;
+        ok = ok && enc.begin(out, key.ed25519_public, key.mlkem_public,
+                             is_dir ? PAYLOAD_ARCHIVE : PAYLOAD_FILE, error);
+        if (ok && is_dir) ok = pack_directory(in_path, enc, stats, error, own_output(out), skip_large);
+        else if (ok) ok = stream_file(in_path, enc, error);
+        ok = ok && enc.finish(error) && out.commit(error);
+    } else if (rsa) {
         auto key = parse_ssh_rsa_public_key_file(pub_path, error);
         if (!key) { std::cerr << "error: " << display_safe(error) << "\n"; return RC_USAGE; }
+        warn_not_quantum_safe(true);
         RSAStreamEncryptor enc;
         ok = ok && enc.begin(out, key->n.data(), key->n.size(), key->e.data(), key->e.size(),
                              key->modulus_bytes(), is_dir ? PAYLOAD_ARCHIVE : PAYLOAD_FILE,
@@ -226,6 +300,7 @@ int cmd_encrypt(std::vector<std::string> args) {
     } else {
         auto key = parse_ssh_public_key_file(pub_path, error);
         if (!key) { std::cerr << "error: " << display_safe(error) << "\n"; return RC_USAGE; }
+        warn_not_quantum_safe(false);
         StreamEncryptor enc;
         ok = ok && enc.begin(out, key->public_key, is_dir ? PAYLOAD_ARCHIVE : PAYLOAD_FILE, error);
         if (ok && is_dir) ok = pack_directory(in_path, enc, stats, error, own_output(out), skip_large);
@@ -253,6 +328,7 @@ int cmd_encrypt(std::vector<std::string> args) {
 
     std::cout << "Encrypted " << in_path << " -> " << out_path << "\n"
               << "  recipient: " << pub_path << "\n";
+    if (hybrid) std::cout << "  protection: post-quantum hybrid (X25519 + ML-KEM-768)\n";
     if (is_dir) {
         std::cout << "  contents : " << stats.files << " files, " << stats.directories
                   << " folders, " << stats.bytes << " bytes before compression\n";
@@ -313,6 +389,7 @@ int cmd_decrypt(std::vector<std::string> args) {
     std::function<bool(ByteSink&, std::string&, bool)> run_of;
     RSAStreamDecryptor rdec;
     StreamDecryptor edec;
+    HybridStreamDecryptor hdec;
     if (kind == "rsa") {
         auto rkey = parse_ssh_rsa_private_key_file(priv_path, error, passphrase);
         if (!rkey) {
@@ -343,6 +420,22 @@ int cmd_decrypt(std::vector<std::string> args) {
         }
         payload_of = [&] { return edec.payload_type(); };
         run_of = [&](ByteSink& o, std::string& e, bool s) { return edec.run(o, e, s); };
+    } else if (kind == "hybrid") {
+        auto edkey = parse_ssh_private_key_file(priv_path, error, passphrase);
+        if (!edkey) {
+            std::cerr << "error: " << display_safe(error) << "\n";
+            ::close(in_fd);
+            return RC_USAGE;
+        }
+        bool began = hdec.begin(in, edkey->private_key, edkey->public_key, error);
+        sodium_memzero(edkey->private_key, sizeof edkey->private_key);
+        if (!began) {
+            std::cerr << "error: " << display_safe(error) << "\n";
+            ::close(in_fd);
+            return RC_FAILURE;
+        }
+        payload_of = [&] { return hdec.payload_type(); };
+        run_of = [&](ByteSink& o, std::string& e, bool s) { return hdec.run(o, e, s); };
     } else {
         std::cerr << "error: not a PKCrypt file (bad header)\n";
         ::close(in_fd);
@@ -421,6 +514,70 @@ int cmd_decrypt(std::vector<std::string> args) {
     return partial ? RC_PARTIAL : RC_OK;
 }
 
+int cmd_pq_pubkey(std::vector<std::string> args) {
+    const auto flagp = std::find(args.begin(), args.end(), "--passphrase");
+    const bool want_pass = flagp != args.end();
+    if (want_pass) args.erase(flagp);
+    if (args.empty() || args.size() > 2) {
+        std::cerr << "usage: pkcrypt pq-pubkey [--passphrase] <ed25519_private_key> "
+                     "[out.pqpub]\n";
+        return RC_USAGE;
+    }
+    const std::string priv_path = args[0];
+    const std::string out_path = args.size() == 2 ? args[1] : priv_path + ".pqpub";
+    std::string pass_buf;
+    if (want_pass) {
+        const char* p = getpass("Enter passphrase for the private key: ");
+        if (p == nullptr) {
+            std::cerr << "error: failed to read passphrase from terminal\n";
+            return RC_USAGE;
+        }
+        pass_buf = p;
+    }
+    std::string error;
+    if (first_token(priv_path + ".pub") == "ssh-rsa") {
+        std::cerr << "error: post-quantum hybrid keys are derived from an Ed25519 key; "
+                     "make one with: ssh-keygen -t ed25519\n";
+        return RC_USAGE;
+    }
+    auto key = parse_ssh_private_key_file(priv_path, error,
+                                          want_pass ? pass_buf.c_str() : nullptr);
+    if (!pass_buf.empty()) sodium_memzero(pass_buf.data(), pass_buf.size());
+    if (!key) { std::cerr << "error: " << display_safe(error) << "\n"; return RC_USAGE; }
+
+    std::vector<unsigned char> blob(HYBRID_PUBLIC_BYTES);
+    std::memcpy(blob.data(), key->public_key, 32);
+    bool ok = derive_mlkem_public(*key, blob.data() + 32, error);
+    sodium_memzero(key->private_key, sizeof key->private_key);
+    if (!ok) { std::cerr << "error: " << display_safe(error) << "\n"; return RC_FAILURE; }
+
+    std::string line = std::string(HYBRID_PUBKEY_TYPE) + " " +
+                       base64_encode(blob.data(), blob.size());
+    const std::string comment = ssh_comment(priv_path + ".pub");
+    if (!comment.empty()) line += " " + comment;
+    line += "\n";
+
+    // A public key: world-readable like id_ed25519.pub, never overwritten.
+    int fd = ::open(out_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+    if (fd < 0) {
+        std::cerr << "error: " << (errno == EEXIST ? "refusing to overwrite existing file: "
+                                                   : "cannot create file: ")
+                  << display_safe(out_path) << "\n";
+        return RC_FAILURE;
+    }
+    const bool wrote = ::write(fd, line.data(), line.size()) == static_cast<ssize_t>(line.size());
+    if (::close(fd) != 0 || !wrote) {
+        ::unlink(out_path.c_str());
+        std::cerr << "error: failed to write " << display_safe(out_path) << "\n";
+        return RC_FAILURE;
+    }
+    std::cout << "Wrote post-quantum hybrid public key " << out_path << "\n"
+              << "  protection: X25519 + ML-KEM-768 (NIST FIPS 203)\n"
+              << "Share " << out_path << " instead of your .pub file. Files encrypted to it are\n"
+              << "decrypted with " << priv_path << ", as before.\n";
+    return RC_OK;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -439,6 +596,7 @@ int main(int argc, char** argv) {
 
     if (cmd == "encrypt")    return cmd_encrypt(args);
     if (cmd == "decrypt")    return cmd_decrypt(args);
+    if (cmd == "pq-pubkey")  return cmd_pq_pubkey(args);
     if (cmd == "version") {
         std::cout << "PKCrypt " << PKCRYPT_VERSION_STRING << "\n";
         return RC_OK;

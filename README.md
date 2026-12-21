@@ -64,11 +64,13 @@ decrypt it — using the same public / private key model as SSH.
   - [Recovering from a damaged file (`--salvage`)](#recovering-from-a-damaged-file---salvage)
   - [Output paths](#output-paths)
   - [Key requirements](#key-requirements)
+  - [Post-quantum protection (`pq-pubkey`)](#post-quantum-protection-pq-pubkey)
 - [How it works: the crypto](#how-it-works-the-crypto)
   - [RSA recipient keys](#rsa-recipient-keys)
   - [Ed25519 → X25519 key conversion](#ed25519--x25519-key-conversion)
   - [Hybrid encryption](#hybrid-encryption)
   - [Key derivation (HKDF)](#key-derivation-hkdf)
+  - [Post-quantum hybrid: X25519 + ML-KEM-768](#post-quantum-hybrid-x25519--ml-kem-768)
 - [File format specification](#file-format-specification)
   - [Folder archives](#folder-archives)
 - [Threat model & security considerations](#threat-model--security-considerations)
@@ -102,6 +104,10 @@ decrypt it — using the same public / private key model as SSH.
 - **Any size, flat memory.** Both implementations stream: files and folders are
   read, compressed, encrypted and written a chunk at a time, so a multi-gigabyte
   input uses a few MiB of memory.
+- **Optional post-quantum protection.** Share a `.pqpub` key (made once with
+  `pkcrypt pq-pubkey`) and files are protected by X25519 **and** ML-KEM-768
+  (NIST FIPS 203), so a future quantum computer cannot open copies recorded today.
+  Decryption still uses your ordinary SSH private key.
 - **Authenticated encryption.** Tampered files and wrong keys are detected and
   rejected — never partially decrypted.
 - **No crypto invented here.** Built entirely on libsodium and `cryptography`, the
@@ -395,6 +401,35 @@ pkcrypt decrypt --salvage ~/.ssh/id_ed25519 photos.pkcrypt
   otherwise). Either way, do not remove your key's passphrase — that weakens your
   SSH key and is unnecessary.
 
+### Post-quantum protection (`pq-pubkey`)
+
+Plain Ed25519 and RSA files can be opened by a large enough quantum computer
+(see the [threat model](#what-pkcrypt-does-not-protect-against)), and
+`pkcrypt encrypt` warns every time you use one. For post-quantum protection the
+recipient runs this **once** with their Ed25519 key:
+
+```bash
+pkcrypt pq-pubkey ~/.ssh/id_ed25519            # add --passphrase for a protected key
+# -> ~/.ssh/id_ed25519.pqpub   (one line, public, nothing secret)
+```
+
+They share `id_ed25519.pqpub` instead of `id_ed25519.pub`. Senders encrypt to it
+exactly as before, and the recipient decrypts with the **same private key**:
+
+```bash
+pkcrypt encrypt alice_id_ed25519.pqpub report.pdf      # no quantum warning
+pkcrypt decrypt ~/.ssh/id_ed25519 report.pdf.pkcrypt
+```
+
+- The `.pqpub` file can always be recreated from the private key: it is derived,
+  not random, and both implementations produce it byte for byte.
+- It needs an **Ed25519** key. RSA keys cannot be upgraded; make an Ed25519 key
+  with `ssh-keygen -t ed25519`.
+- It needs ML-KEM support: Python's `cryptography` with the `mlkem` module (49.0
+  is tested), and for the C++ binary **OpenSSL 3.5 or later**. Older builds still
+  handle every other key type and say so clearly when asked for this one.
+- The Swift engine and the CryptFile Mac app do not read hybrid files yet.
+
 ---
 
 ## How it works: the crypto
@@ -459,6 +494,45 @@ where `info = "PKCrypt/v2/x25519-ecdh+aead" || eph_pk || recipient_x_pk`.
 Binding the two public keys into `info` guarantees a distinct key for every
 (sender, recipient, file) combination.
 
+### Post-quantum hybrid: X25519 + ML-KEM-768
+
+A hybrid container runs **two** key exchanges and needs both to recover the file key:
+
+1. **X25519**, exactly as above: an ephemeral keypair and ECDH with the
+   recipient's converted Ed25519 key.
+2. **ML-KEM-768** (NIST FIPS 203, a lattice-based key-encapsulation mechanism):
+   the sender encapsulates to the recipient's ML-KEM public key, producing a
+   1088-byte ciphertext and a 32-byte shared secret.
+3. **Combine.** The file key is
+   ```
+   HKDF-SHA256(salt = "PKCrypt",
+               IKM  = x25519_secret || mlkem_secret,
+               info = "PKCrypt/v4/x25519+mlkem768+aead" || eph_pk || recipient_x_pk
+                      || mlkem_ciphertext || SHA-256(mlkem_public_key))
+   ```
+   An attacker must break X25519 **and** ML-KEM-768 to read the file. A quantum
+   computer breaks only the first, and if a flaw is ever found in the much newer
+   ML-KEM, X25519 still protects the file. Major TLS deployments combine
+   `X25519MLKEM768` the same way.
+
+**Where the ML-KEM key comes from.** OpenSSH key files have no slot for an ML-KEM
+key, so the recipient's ML-KEM-768 keypair is derived from their Ed25519 seed:
+
+```
+mlkem_seed (64 B, d || z) = HKDF-SHA256(salt = "PKCrypt", IKM = ed25519_seed,
+                                        info = "PKCrypt/v4/mlkem768-seed")
+```
+
+A quantum attacker running Shor's algorithm on the Ed25519 public key recovers
+the signing scalar `clamp(SHA-512(seed)[0:32])`, not the seed itself. Getting
+from the scalar back to the seed means inverting SHA-512, which quantum computers
+cannot do in practice. The ML-KEM key therefore stays secret. The `.pqpub` file
+is one line:
+
+```
+pkcrypt-hybrid-v1 <base64(ed25519_public (32 B) || mlkem768_public (1184 B))> [comment]
+```
+
 ---
 
 ## File format specification
@@ -481,6 +555,20 @@ format version 3 (`PKCRYPT\x03`) with this header, in order:
 The wrapped-key length is inferred from the recipient's RSA key. The complete
 RSA header is authenticated as AAD for each chunk, followed by the same
 final-chunk flag used in version 2.
+
+Post-quantum hybrid files use format version 4 (`PKCRYPT\x04`):
+
+| Hybrid header field | Size | Description |
+|---------------------|------|-------------|
+| `magic` | 8 B | `PKCRYPT` followed by `0x04`. |
+| `cipher`, `payload` | 1 B each | Same values as version 2. |
+| `eph_pub` | 32 B | Sender's ephemeral X25519 public key. |
+| `kem_ct` | 1088 B | ML-KEM-768 ciphertext. |
+| `base nonce` | 12 or 24 B | Selected by the payload cipher. |
+| `chunk_len` | 4 B | Big-endian maximum plaintext chunk size. |
+
+The chunks that follow are exactly as in version 2. The whole header, including
+both key-exchange values, is authenticated as AAD for every chunk.
 
 ### Ed25519 container (version 2)
 
@@ -563,6 +651,15 @@ This section states honestly what PKCrypt does and does not guarantee.
 - **The recipient's machine being compromised while decrypting.** PKCrypt decrypts
   into plaintext in memory and writes it to disk; a keylogger, active malware, or
   memory dump on the recipient's machine could capture it.
+- **A future quantum computer, unless you use a `.pqpub` key ("harvest now,
+  decrypt later").** Plain Ed25519 and RSA files protect the per-file key with
+  public-key math that Shor's algorithm breaks: X25519 elliptic-curve
+  Diffie-Hellman for Ed25519, RSA-OAEP for RSA. Anyone who keeps a copy of such a
+  file could recover its key once a large enough quantum computer exists, so
+  `pkcrypt encrypt` prints a warning on stderr whenever you use one. Files
+  encrypted to a [post-quantum hybrid key](#post-quantum-protection-pq-pubkey) add
+  ML-KEM-768 and are not affected. The bulk cipher (AES-256-GCM /
+  XChaCha20-Poly1305) and HKDF-SHA256 are not the weak point in either case.
 - **Forward secrecy against the *recipient*.** The recipient can decrypt at any time
   (past, present, future) as long as they hold the private key — by design.
 - **Denial of service.** Anyone with the public key can encrypt files *for* the

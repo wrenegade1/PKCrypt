@@ -211,6 +211,7 @@ def ed25519_private_to_x25519_private(seed: bytes, ed_public: bytes) -> bytes:
 # Each chunk's AAD is header || final_flag (0x00, or 0x01 for the last chunk).
 _MAGIC = b"PKCRYPT\x02"            # Ed25519 (X25519 ECDH) container
 _MAGIC_RSA = b"PKCRYPT\x03"        # RSA (OAEP-wrapped session key) container
+_MAGIC_HYBRID = b"PKCRYPT\x04"     # Ed25519 hybrid X25519 + ML-KEM-768 container
 _MAGIC_BYTES = len(_MAGIC)            # 8
 _CIPHER_BYTES = 1
 _PAYLOAD_BYTES = 1
@@ -236,6 +237,7 @@ _PREFIX_BYTES = _MAGIC_BYTES + _CIPHER_BYTES + _PAYLOAD_BYTES
 _MAGICS = {
     _MAGIC: "ed25519",
     _MAGIC_RSA: "rsa",
+    _MAGIC_HYBRID: "hybrid",
 }
 
 _FLAG_MORE = b"\x00"
@@ -320,7 +322,7 @@ def peek_payload_type(fileobj) -> int:
 
 
 def peek_container_kind(fileobj) -> str:
-    """Return the container scheme, "ed25519" or "rsa", leaving the position
+    """Return the container scheme, "ed25519", "rsa" or "hybrid", leaving the position
     unchanged. (The magic is authenticated only once the container decrypts.)"""
     pos = fileobj.tell()
     try:
@@ -444,6 +446,9 @@ class Decryptor:
         # Expected header:
         #   magic | cipher | payload | eph_pub | base_nonce | chunk_len
         scheme, cipher, payload_type = _parse_prefix(header)
+        if scheme == "hybrid":
+            raise ValueError("this container is post-quantum hybrid; use "
+                             "decrypt_stream_hybrid")
         if scheme != "ed25519":
             raise ValueError(
                 "this container is RSA-encrypted; use the corresponding "
@@ -1002,3 +1007,274 @@ def encrypt_bytes_rsa(plaintext: bytes, rsa_public, cipher: int = _CIPHER_AES,
 
 def decrypt_bytes_rsa(container: bytes, rsa_private) -> bytes:
     return b"".join(decrypt_stream_rsa([container], rsa_private))
+
+
+# ---------------------------------------------------------------------------
+# Post-quantum hybrid recipient keys: X25519 + ML-KEM-768 (NIST FIPS 203)
+#
+# The Ed25519 and RSA containers both rest on math that a large quantum
+# computer breaks (Shor's algorithm), so a file recorded today could be opened
+# later. This container adds ML-KEM-768 next to X25519 and derives the file key
+# from BOTH shared secrets: an attacker has to break both to read the file.
+#
+# Key distribution: SSH key files have no room for an ML-KEM key, so the
+# recipient's ML-KEM-768 keypair is derived deterministically from their
+# Ed25519 private seed:
+#
+#     mlkem_seed (d || z, 64 bytes) = HKDF-SHA256(ikm=ed25519_seed, salt="PKCrypt",
+#                                                 info="PKCrypt/v4/mlkem768-seed")
+#
+# Shor's algorithm on the Ed25519 public key yields the signing scalar
+# (clamped SHA-512(seed)[:32]), not the seed, so it does not reveal the ML-KEM
+# key. The recipient publishes a "hybrid public key" once
+# (`pkcrypt pq-pubkey ~/.ssh/id_ed25519`):
+#
+#     pkcrypt-hybrid-v1 <base64(ed25519_pub(32) || mlkem768_ek(1184))> [comment]
+#
+# and decrypts with the same OpenSSH private key as before.
+#
+#   header (AAD for every chunk):
+#     magic       8 bytes   b"PKCRYPT\x04"
+#     cipher      1 byte    0x00 = AES-256-GCM | 0x01 = XChaCha20-Poly1305
+#     payload     1 byte    0x00 = single file | 0x01 = ZIP archive (a folder)
+#     eph_pub    32 bytes   sender's ephemeral X25519 public key
+#     kem_ct   1088 bytes   ML-KEM-768 ciphertext to the recipient's ek
+#     base_nonce  12|24 B   AEAD base nonce
+#     chunk_len   4 bytes   max plaintext bytes per chunk, big-endian
+#
+#   key = HKDF-SHA256(ikm  = x25519_shared(32) || mlkem_shared(32),
+#                     salt = "PKCrypt",
+#                     info = "PKCrypt/v4/x25519+mlkem768+aead" || eph_pub
+#                            || recipient_x25519_pub || kem_ct || SHA-256(ek))
+#
+# The payload is the same chunked AEAD scheme as the other containers.
+# ---------------------------------------------------------------------------
+
+HYBRID_PUBKEY_TYPE = "pkcrypt-hybrid-v1"
+HKDF_INFO_V4 = b"PKCrypt/v4/x25519+mlkem768+aead"
+HKDF_INFO_MLKEM_SEED = b"PKCrypt/v4/mlkem768-seed"
+MLKEM768_EK_BYTES = 1184
+MLKEM768_CT_BYTES = 1088
+_MLKEM_SEED_BYTES = 64
+HYBRID_PUBLIC_BYTES = _ED_PUBLIC_BYTES + MLKEM768_EK_BYTES     # 1216
+
+
+def _mlkem():
+    """The ML-KEM module of ``cryptography``, or a clear error if too old."""
+    try:
+        from cryptography.hazmat.primitives.asymmetric import mlkem
+        mlkem.MLKEM768PrivateKey
+    except (ImportError, AttributeError):
+        raise ValueError(
+            "post-quantum hybrid mode needs a 'cryptography' with ML-KEM support "
+            "(pip install -U cryptography)") from None
+    return mlkem
+
+
+def mlkem_seed_from_ed25519_seed(ed25519_seed: bytes) -> bytes:
+    """The 64-byte ML-KEM-768 seed (d || z) for an Ed25519 private seed."""
+    if len(ed25519_seed) != 32:
+        raise ValueError("Ed25519 seed must be 32 bytes")
+    return HKDF(algorithm=hashes.SHA256(), length=_MLKEM_SEED_BYTES,
+                salt=HKDF_SALT, info=HKDF_INFO_MLKEM_SEED).derive(ed25519_seed)
+
+
+def _mlkem_private(ed25519_seed: bytes):
+    from cryptography.exceptions import UnsupportedAlgorithm
+    mlkem = _mlkem()
+    try:
+        return mlkem.MLKEM768PrivateKey.from_seed_bytes(
+            mlkem_seed_from_ed25519_seed(ed25519_seed))
+    except UnsupportedAlgorithm:
+        raise ValueError("this OpenSSL build lacks ML-KEM-768; post-quantum hybrid "
+                         "mode is unavailable") from None
+
+
+def hybrid_public_key(ed25519_seed: bytes, ed25519_public: bytes) -> bytes:
+    """The recipient's 1216-byte hybrid public key:
+    Ed25519 public key || ML-KEM-768 encapsulation key."""
+    if len(ed25519_public) != _ED_PUBLIC_BYTES:
+        raise ValueError("Ed25519 public key must be 32 bytes")
+    ek = _mlkem_private(ed25519_seed).public_key().public_bytes_raw()
+    return bytes(ed25519_public) + ek
+
+
+def split_hybrid_public_key(blob: bytes) -> tuple[bytes, bytes]:
+    """(ed25519_public, mlkem_ek) from a 1216-byte hybrid public key."""
+    if len(blob) != HYBRID_PUBLIC_BYTES:
+        raise ValueError("hybrid public key has the wrong length")
+    return blob[:_ED_PUBLIC_BYTES], blob[_ED_PUBLIC_BYTES:]
+
+
+def _derive_hybrid_key(ss_x: bytes, ss_kem: bytes, eph_pub: bytes,
+                       recipient_x: bytes, kem_ct: bytes, ek: bytes) -> bytes:
+    return HKDF(
+        algorithm=hashes.SHA256(),
+        length=32,
+        salt=HKDF_SALT,
+        info=(HKDF_INFO_V4 + eph_pub + recipient_x + kem_ct
+              + hashlib.sha256(ek).digest()),
+    ).derive(ss_x + ss_kem)
+
+
+def _hybrid_header_size(nonce_len: int) -> int:
+    return (_PREFIX_BYTES + _EPH_PUB_BYTES + MLKEM768_CT_BYTES + nonce_len
+            + _CHUNK_LEN_BYTES)
+
+
+class HybridEncryptor(RSAEncryptor):
+    """Per-chunk encryptor for the hybrid container. Chunk sealing is shared
+    with RSAEncryptor; only how the 32-byte file key is set up differs."""
+
+    def __init__(self, recipient_ed25519_public: bytes, recipient_mlkem_public: bytes,
+                 cipher: int = _CIPHER_AES, chunk_len: int = DEFAULT_CHUNK_LEN,
+                 payload_type: int = PAYLOAD_FILE):
+        if payload_type not in _PAYLOAD_TYPES:
+            raise ValueError(f"unsupported payload type: {payload_type:#x}")
+        if not 0 < chunk_len <= _MAX_CHUNK_LEN:
+            raise ValueError("chunk_len must be between 1 and 16 MiB")
+        if len(recipient_mlkem_public) != MLKEM768_EK_BYTES:
+            raise ValueError("ML-KEM-768 public key must be 1184 bytes")
+        nonce_len = _nonce_len_for(cipher)
+        mlkem = _mlkem()
+
+        self.cipher = cipher
+        self.payload_type = payload_type
+        self.chunk_len = chunk_len
+        self._is_aes = (cipher == _CIPHER_AES)
+        self._index = 0
+        self._closed = False
+
+        recipient_x = ed25519_public_to_x25519_public(recipient_ed25519_public)
+        ephemeral_private = x25519.X25519PrivateKey.generate()
+        eph_pub = ephemeral_private.public_key().public_bytes_raw()
+        ss_x = ephemeral_private.exchange(
+            x25519.X25519PublicKey.from_public_bytes(recipient_x))
+        try:
+            ek_key = mlkem.MLKEM768PublicKey.from_public_bytes(recipient_mlkem_public)
+        except ValueError:
+            raise ValueError("malformed ML-KEM-768 public key") from None
+        ss_kem, kem_ct = ek_key.encapsulate()
+
+        self._key = _derive_hybrid_key(ss_x, ss_kem, eph_pub, recipient_x, kem_ct,
+                                       bytes(recipient_mlkem_public))
+        self._base_nonce = os.urandom(nonce_len)
+        self.header = (
+            _MAGIC_HYBRID
+            + bytes([cipher, payload_type])
+            + eph_pub
+            + kem_ct
+            + self._base_nonce
+            + chunk_len.to_bytes(_CHUNK_LEN_BYTES, "big")
+        )
+
+
+class HybridDecryptor(RSADecryptor):
+    """Per-chunk decryptor for the hybrid container (see RSADecryptor for the
+    chunk interface). Needs only the recipient's Ed25519 seed and public key:
+    the ML-KEM-768 private key is re-derived from the seed."""
+
+    def __init__(self, header: bytes, seed: bytes, ed_public: bytes):
+        scheme, cipher, payload_type = _parse_prefix(header)
+        if scheme != "hybrid":
+            raise ValueError("this container is not post-quantum hybrid")
+        nonce_len = _nonce_len_for(cipher)
+        if len(header) != _hybrid_header_size(nonce_len):
+            raise ValueError("encrypted payload too short or corrupt")
+        off = _PREFIX_BYTES
+        eph_pub = header[off:off + _EPH_PUB_BYTES]; off += _EPH_PUB_BYTES
+        kem_ct = header[off:off + MLKEM768_CT_BYTES]; off += MLKEM768_CT_BYTES
+        base_nonce = header[off:off + nonce_len]; off += nonce_len
+        chunk_len = int.from_bytes(header[off:off + _CHUNK_LEN_BYTES], "big")
+        if chunk_len <= 0:
+            raise ValueError("invalid chunk size in header")
+        if chunk_len > _MAX_CHUNK_LEN:
+            raise ValueError("chunk size in header too large (limit 16 MiB)")
+
+        self.cipher = cipher
+        self.payload_type = payload_type
+        self._is_aes = (cipher == _CIPHER_AES)
+        self.chunk_len = chunk_len
+        self.block_size = chunk_len + _TAG_BYTES
+        self._header = bytes(header)
+        self._base_nonce = base_nonce
+        self._index = 0
+        self._closed = False
+        self._key = b"\x00" * 32
+
+        recipient_x_public = ed25519_public_to_x25519_public(ed_public)
+        recipient_private = x25519.X25519PrivateKey.from_private_bytes(
+            ed25519_private_to_x25519_private(seed, ed_public))
+        try:
+            ss_x = recipient_private.exchange(
+                x25519.X25519PublicKey.from_public_bytes(eph_pub))
+        except ValueError:
+            raise ValueError(DECRYPT_FAILED) from None
+        kem_private = _mlkem_private(seed)
+        ek = kem_private.public_key().public_bytes_raw()
+        # ML-KEM uses implicit rejection: a wrong key or a tampered ciphertext
+        # yields an unrelated secret, so the first chunk's tag fails.
+        ss_kem = kem_private.decapsulate(kem_ct)
+        self._key = _derive_hybrid_key(ss_x, ss_kem, eph_pub, recipient_x_public,
+                                       kem_ct, ek)
+
+
+class HybridStreamEncryptor(RSAStreamEncryptor):
+    """Push-style, file-like streaming encryptor for the hybrid container."""
+
+    def __init__(self, sink, recipient_ed25519_public: bytes,
+                 recipient_mlkem_public: bytes, cipher: int = _CIPHER_AES,
+                 chunk_len: int = DEFAULT_CHUNK_LEN,
+                 payload_type: int = PAYLOAD_FILE):
+        enc = HybridEncryptor(recipient_ed25519_public, recipient_mlkem_public,
+                              cipher, chunk_len, payload_type)
+        self._w = _RSAStreamWriter(enc, sink)
+
+
+def encrypt_stream_hybrid(plaintext_iter, recipient_ed25519_public: bytes,
+                          recipient_mlkem_public: bytes, cipher: int = _CIPHER_AES,
+                          chunk_len: int = DEFAULT_CHUNK_LEN,
+                          payload_type: int = PAYLOAD_FILE):
+    """Stream-encrypt to a hybrid public key: yield the header, then chunks."""
+    out: list[bytes] = []
+    writer = HybridStreamEncryptor(out.append, recipient_ed25519_public,
+                                   recipient_mlkem_public, cipher, chunk_len,
+                                   payload_type)
+    try:
+        for piece in _pieces(plaintext_iter, chunk_len):
+            writer.write(piece)
+            yield from out
+            out.clear()
+        writer.close()
+        yield from out
+    finally:
+        writer.abort()
+
+
+def decrypt_stream_hybrid(container_iter, recipient_ed25519_seed: bytes,
+                          recipient_ed25519_public: bytes, salvage: bool = False):
+    """Stream-decrypt a hybrid container with the recipient's Ed25519 key."""
+
+    def make(header: bytes) -> HybridDecryptor:
+        return HybridDecryptor(header, recipient_ed25519_seed, recipient_ed25519_public)
+
+    def size(prefix: bytes) -> int:
+        _, cipher, _ = _parse_prefix(prefix)
+        return _hybrid_header_size(_nonce_len_for(cipher))
+
+    yield from _decrypt_stream(container_iter, make, size, salvage)
+
+
+def encrypt_bytes_hybrid(plaintext: bytes, recipient_ed25519_public: bytes,
+                         recipient_mlkem_public: bytes, cipher: int = _CIPHER_AES,
+                         chunk_len: int = DEFAULT_CHUNK_LEN,
+                         payload_type: int = PAYLOAD_FILE) -> bytes:
+    return b"".join(encrypt_stream_hybrid([plaintext], recipient_ed25519_public,
+                                          recipient_mlkem_public, cipher,
+                                          chunk_len, payload_type))
+
+
+def decrypt_bytes_hybrid(container: bytes, recipient_ed25519_seed: bytes,
+                         recipient_ed25519_public: bytes) -> bytes:
+    return b"".join(decrypt_stream_hybrid([container], recipient_ed25519_seed,
+                                          recipient_ed25519_public))
