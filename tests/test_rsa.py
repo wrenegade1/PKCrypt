@@ -126,7 +126,7 @@ def _cli_encrypt(pub, src, out):
     import os
     import sys
     from pkcrypt_lib.cli import main
-    sys.argv = ["pkcrypt", "encrypt", str(pub), str(src), str(out)]
+    sys.argv = ["pkcrypt", "encrypt", "--classic", str(pub), str(src), str(out)]
     return main()
 
 
@@ -194,7 +194,7 @@ def test_malformed_rsa_public_key_refused(tmp_path, tool, case):
     payload = tmp_path / "p.txt"
     payload.write_text("secret")
     cmd = [sys.executable, "-m", "pkcrypt_lib"] if tool == "py" else [str(_BIN)]
-    r = subprocess.run([*cmd, "encrypt", str(pub), str(payload)], capture_output=True,
+    r = subprocess.run([*cmd, "encrypt", "--classic", str(pub), str(payload)], capture_output=True,
                        text=True, cwd=_ROOT)
     assert r.returncode == 2, r.stdout + r.stderr          # key error, both tools
     assert "Traceback" not in r.stderr

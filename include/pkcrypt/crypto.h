@@ -219,7 +219,7 @@ public:
     bool write(const unsigned char* data, size_t n, std::string& error) override;
     bool finish(std::string& error);
 
-private:
+protected:  // HybridStreamEncryptor reuses the chunk sealing
     bool seal(bool final, std::string& error);
     void wipe();
 
@@ -259,7 +259,7 @@ public:
 
     bool run(ByteSink& out, std::string& error, bool salvage = false);
 
-private:
+protected:  // HybridStreamDecryptor reuses the chunk opening
     bool open(const std::vector<unsigned char>& ct, bool final, ByteSink& out,
               std::string& error);
     void wipe();
@@ -274,6 +274,65 @@ private:
     uint64_t index_ = 0;
     std::vector<unsigned char> aad_;        // header || final flag
     std::vector<unsigned char> plain_;      // plaintext scratch
+};
+
+// ---------------------------------------------------------------------------
+// Post-quantum hybrid container: X25519 + ML-KEM-768 (NIST FIPS 203).
+// Interoperable with pkcrypt_lib/core.py, which documents the scheme in full.
+//
+//   header:
+//     magic       8 bytes   "PKCRYPT\x04"
+//     cipher      1 byte    0x00 = AES-256-GCM | 0x01 = XChaCha20-Poly1305
+//     payload     1 byte    0x00 = single file | 0x01 = ZIP archive (a folder)
+//     eph_pub    32 bytes   sender's ephemeral X25519 public key
+//     kem_ct   1088 bytes   ML-KEM-768 ciphertext
+//     base_nonce  12|24 B   AEAD base nonce
+//     chunk_len   4 bytes   max plaintext bytes per chunk, big-endian
+//
+//   key = HKDF-SHA256(ikm = x25519_ss || mlkem_ss, salt = "PKCrypt",
+//                     info = HKDF_INFO_V4 || eph_pub || recipient_x_pub
+//                            || kem_ct || SHA-256(mlkem_ek))
+//
+// The recipient's ML-KEM-768 keypair is derived from their Ed25519 seed:
+//   mlkem_seed(64) = HKDF-SHA256(ikm = seed, salt = "PKCrypt", info = HKDF_INFO_MLKEM_SEED)
+// so decryption needs only the usual OpenSSH Ed25519 private key. The public
+// half is shared as a one-line "pkcrypt-hybrid-v1 <base64(ed_pub || ek)>" file.
+// Requires OpenSSL 3.5 or later (ML-KEM); otherwise begin() fails cleanly.
+// ---------------------------------------------------------------------------
+
+constexpr char PKCRYPT_MAGIC_HYBRID[8] = { 'P','K','C','R','Y','P','T', 0x04 };
+constexpr size_t MLKEM768_EK_BYTES = 1184;
+constexpr size_t MLKEM768_CT_BYTES = 1088;
+constexpr size_t MLKEM_SS_BYTES    = 32;
+constexpr size_t MLKEM_SEED_BYTES  = 64;
+constexpr size_t HYBRID_PUBLIC_BYTES = 32 + MLKEM768_EK_BYTES;   // 1216
+constexpr char HYBRID_PUBKEY_TYPE[] = "pkcrypt-hybrid-v1";
+constexpr char HKDF_INFO_V4[] = "PKCrypt/v4/x25519+mlkem768+aead";
+constexpr char HKDF_INFO_MLKEM_SEED[] = "PKCrypt/v4/mlkem768-seed";
+
+// True if this build has ML-KEM-768 (OpenSSL 3.5+), i.e. supports .pqc files.
+bool mlkem_available();
+
+// The recipient's ML-KEM-768 encapsulation key, derived from the Ed25519 seed
+// in `key` (which must hold its private half).
+bool derive_mlkem_public(const Ed25519Key& key, unsigned char ek[MLKEM768_EK_BYTES],
+                         std::string& error);
+
+// Streaming hybrid encryption: as RSAStreamEncryptor, but the 32-byte file key
+// comes from X25519 + ML-KEM-768 instead of an RSA-wrapped random key.
+class HybridStreamEncryptor : public RSAStreamEncryptor {
+public:
+    bool begin(ByteSink& out, const unsigned char recipient_ed25519_public[32],
+               const unsigned char recipient_mlkem_public[MLKEM768_EK_BYTES],
+               unsigned char payload_type, std::string& error,
+               unsigned char cipher = CIPHER_AES, size_t chunk_len = DEFAULT_CHUNK_LEN);
+};
+
+// Streaming hybrid decryption with the recipient's Ed25519 seed + public key.
+class HybridStreamDecryptor : public RSAStreamDecryptor {
+public:
+    bool begin(ByteSource& in, const unsigned char recipient_ed25519_seed[32],
+               const unsigned char recipient_ed25519_public[32], std::string& error);
 };
 
 } // namespace pkcrypt

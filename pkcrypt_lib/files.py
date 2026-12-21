@@ -131,20 +131,27 @@ class AtomicOutput:
             self.close()
 
 
-def encrypted_output_path(input_path: str) -> str:
-    """Default output path when encrypting: ``<input>.pkcrypt`` (for a
-    folder ``photos/``, ``photos.pkcrypt``)."""
-    return (input_path.rstrip("/") or input_path) + ".pkcrypt"
+QUANTUM_SAFE_EXT = ".pqc"           # post-quantum hybrid files ("Post Quantum Crypt")
+CLASSIC_EXT = ".pkcrypt"            # plain Ed25519 / RSA files (--classic)
+
+
+def encrypted_output_path(input_path: str, ext: str = CLASSIC_EXT) -> str:
+    """Default output path when encrypting: ``<input><ext>`` (for a folder
+    ``photos/``, ``photos<ext>``). Quantum-safe files use ``.pqc``."""
+    return (input_path.rstrip("/") or input_path) + ext
 
 
 def decrypted_output_path(input_path: str) -> str:
-    """Default output path when decrypting: strip ``.pkcrypt`` or append
-    ``.decrypted``, refusing to overwrite an existing file."""
+    """Default output path when decrypting: strip ``.pqc`` / ``.pkcrypt`` or
+    append ``.decrypted``, refusing to overwrite an existing file. (The file
+    type is read from its header, never from the name.)"""
     p = Path(input_path)
-    if p.name.endswith(".pkcrypt"):
-        cand = Path(str(p)[: -len(".pkcrypt")])
-        if cand.name and not cand.exists():
-            return str(cand)
+    for ext in (QUANTUM_SAFE_EXT, CLASSIC_EXT):
+        if p.name.endswith(ext):
+            cand = Path(str(p)[: -len(ext)])
+            if cand.name and not cand.exists():
+                return str(cand)
+            break
     return unused_path(input_path + ".decrypted")
 
 

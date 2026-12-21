@@ -1,8 +1,17 @@
 # PKCryptEngine
 
-A separate SwiftPM library that re-implements the PKCrypt v2 (Ed25519) and v3 (RSA)
-container protocol natively in Swift, byte-for-byte against the Python/C++ reference
-implementations. Phase 3's CryptFile app imports this library.
+A separate SwiftPM library that re-implements the PKCrypt v2 (Ed25519), v3 (RSA) and
+v4 quantum-safe hybrid (`.pqc`: X25519 + ML-KEM-768) container protocol natively in
+Swift, byte-for-byte against the Python/C++ reference implementations. Phase 3's
+CryptFile app imports this library.
+
+**Quantum-safe (v4):** ML-KEM-768 comes from CryptoKit (`MLKEM768`), available on
+macOS 26 and later; on older systems `.pqc` operations fail with a clear
+`unsupportedFormat` error and everything else still works. The recipient's ML-KEM
+key is derived from their Ed25519 seed (HKDF-SHA256), so `.pqc` files decrypt with
+the ordinary OpenSSH private key; `KeyMaterial.hybridPublicKeyLine` produces the
+same `.pqpub` file as `pkcrypt pq-pubkey`. `HybridTests` pins this with the shared
+known-answer vectors and checks interop with the C++ binary in both directions.
 
 **Audited primitive split (Phase 1):** CryptoKit (X25519 ECDH / HKDF-SHA256 /
 AES-256-GCM), Apple `SecKey` (RSA-OAEP SHA-256 + MGF1-SHA-256, empty label), and a

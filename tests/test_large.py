@@ -81,7 +81,7 @@ def test_large_roundtrip(keys, big_input, enc, dec, mode):
     container, out = work / "c.pkcrypt", work / "out"
 
     t0 = time.monotonic()
-    enc_mb = _peak_rss_mb(command(enc, "encrypt", keys["pub"], src, container))
+    enc_mb = _peak_rss_mb(command(enc, "encrypt", "--classic", keys["pub"], src, container))
     t1 = time.monotonic()
     dec_mb = _peak_rss_mb(command(dec, "decrypt", keys["priv"], container, out))
     t2 = time.monotonic()

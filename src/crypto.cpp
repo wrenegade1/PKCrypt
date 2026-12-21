@@ -19,6 +19,12 @@
 #include <openssl/err.h>
 #include <openssl/core_names.h>
 #include <openssl/param_build.h>
+#include <openssl/opensslv.h>
+// ML-KEM (FIPS 203) arrived in OpenSSL 3.5. -DPKCRYPT_NO_MLKEM builds without it
+// (as on an older OpenSSL), to test that path.
+#if OPENSSL_VERSION_NUMBER >= 0x30500000L && !defined(PKCRYPT_NO_MLKEM)
+#define PKCRYPT_HAS_MLKEM 1
+#endif
 #endif
 
 namespace pkcrypt {
@@ -806,6 +812,278 @@ bool RSAStreamDecryptor::open(const std::vector<unsigned char>& ct, bool final, 
     bool ok = out.write(plain_.data(), static_cast<size_t>(pt_len), error);
     sodium_memzero(plain_.data(), static_cast<size_t>(pt_len));
     return ok;
+}
+
+// ---------------------------------------------------------------------------
+// Post-quantum hybrid (PKCRYPT\x04 container): X25519 + ML-KEM-768
+// ---------------------------------------------------------------------------
+
+namespace {
+
+#ifndef PKCRYPT_HAS_MLKEM
+constexpr char NO_MLKEM[] =
+    "this build lacks ML-KEM (needs OpenSSL 3.5 or later); post-quantum hybrid "
+    "keys are unsupported in the C++ binary (the Python CLI supports them)";
+#else
+// HKDF-SHA256 (RFC 5869) with any output length up to 255 blocks and any
+// info length. hkdf_sha256 above is the 32-byte, short-info special case.
+void hkdf_sha256_any(unsigned char* out, size_t out_len,
+                     const unsigned char* ikm, size_t ikm_len,
+                     const std::vector<unsigned char>& info) {
+    unsigned char prk[32], t[32];
+    hmac_sha256(prk, reinterpret_cast<const unsigned char*>(HKDF_SALT_BYTES),
+                sizeof(HKDF_SALT_BYTES), ikm, ikm_len);
+    size_t done = 0;
+    for (unsigned char i = 1; done < out_len; ++i) {
+        crypto_auth_hmacsha256_state st;
+        crypto_auth_hmacsha256_init(&st, prk, sizeof prk);
+        if (i > 1) crypto_auth_hmacsha256_update(&st, t, sizeof t);
+        crypto_auth_hmacsha256_update(&st, info.data(), info.size());
+        crypto_auth_hmacsha256_update(&st, &i, 1);
+        crypto_auth_hmacsha256_final(&st, t);
+        size_t take = std::min(sizeof t, out_len - done);
+        std::memcpy(out + done, t, take);
+        done += take;
+    }
+    sodium_memzero(prk, sizeof prk);
+    sodium_memzero(t, sizeof t);
+}
+
+std::vector<unsigned char> label_bytes(const char* label) {
+    return std::vector<unsigned char>(label, label + std::strlen(label));
+}
+
+// The 32-byte hybrid file key (see crypto.h).
+void derive_hybrid_key(const unsigned char ss_x[32], const unsigned char ss_kem[32],
+                       const unsigned char eph_pub[32], const unsigned char recipient_x[32],
+                       const unsigned char* kem_ct, const unsigned char* ek,
+                       unsigned char key[KEY_BYTES]) {
+    std::vector<unsigned char> info = label_bytes(HKDF_INFO_V4);
+    info.insert(info.end(), eph_pub, eph_pub + 32);
+    info.insert(info.end(), recipient_x, recipient_x + 32);
+    info.insert(info.end(), kem_ct, kem_ct + MLKEM768_CT_BYTES);
+    unsigned char ek_hash[crypto_hash_sha256_BYTES];
+    crypto_hash_sha256(ek_hash, ek, MLKEM768_EK_BYTES);
+    info.insert(info.end(), ek_hash, ek_hash + sizeof ek_hash);
+    unsigned char ikm[64];
+    std::memcpy(ikm, ss_x, 32);
+    std::memcpy(ikm + 32, ss_kem, 32);
+    hkdf_sha256_any(key, KEY_BYTES, ikm, sizeof ikm, info);
+    sodium_memzero(ikm, sizeof ikm);
+}
+
+// An ML-KEM-768 key from OSSL_PARAMs: the 64-byte seed (a keypair) or the
+// 1184-byte encapsulation key (public only). nullptr on failure.
+EVP_PKEY* mlkem_key(const char* param, const unsigned char* data, size_t len,
+                    int selection) {
+    OSSL_PARAM params[2] = {
+        OSSL_PARAM_construct_octet_string(param, const_cast<unsigned char*>(data), len),
+        OSSL_PARAM_construct_end()};
+    EVP_PKEY_CTX* ctx = EVP_PKEY_CTX_new_from_name(nullptr, "ML-KEM-768", nullptr);
+    EVP_PKEY* pkey = nullptr;
+    if (!ctx || EVP_PKEY_fromdata_init(ctx) <= 0 ||
+        EVP_PKEY_fromdata(ctx, &pkey, selection, params) <= 0) {
+        pkey = nullptr;
+    }
+    EVP_PKEY_CTX_free(ctx);
+    return pkey;
+}
+
+// The recipient's ML-KEM-768 keypair, from their Ed25519 seed.
+EVP_PKEY* mlkem_from_ed25519_seed(const unsigned char seed[32]) {
+    unsigned char kem_seed[MLKEM_SEED_BYTES];
+    hkdf_sha256_any(kem_seed, sizeof kem_seed, seed, 32, label_bytes(HKDF_INFO_MLKEM_SEED));
+    EVP_PKEY* pkey = mlkem_key(OSSL_PKEY_PARAM_ML_KEM_SEED, kem_seed, sizeof kem_seed,
+                               EVP_PKEY_KEYPAIR);
+    sodium_memzero(kem_seed, sizeof kem_seed);
+    return pkey;
+}
+
+bool mlkem_public_bytes(EVP_PKEY* pkey, unsigned char ek[MLKEM768_EK_BYTES]) {
+    size_t n = 0;
+    return EVP_PKEY_get_octet_string_param(pkey, OSSL_PKEY_PARAM_PUB_KEY, ek,
+                                           MLKEM768_EK_BYTES, &n) == 1 &&
+           n == MLKEM768_EK_BYTES;
+}
+#endif
+
+} // namespace
+
+bool mlkem_available() {
+#ifdef PKCRYPT_HAS_MLKEM
+    return true;
+#else
+    return false;
+#endif
+}
+
+bool derive_mlkem_public(const Ed25519Key& key, unsigned char ek[MLKEM768_EK_BYTES],
+                         std::string& error) {
+#ifndef PKCRYPT_HAS_MLKEM
+    (void)key; (void)ek;
+    error = NO_MLKEM;
+    return false;
+#else
+    if (!key.has_private) { error = "key has no private half"; return false; }
+    EVP_PKEY* pkey = mlkem_from_ed25519_seed(key.private_key);
+    bool ok = pkey && mlkem_public_bytes(pkey, ek);
+    EVP_PKEY_free(pkey);
+    if (!ok) error = "ML-KEM-768 key derivation failed";
+    return ok;
+#endif
+}
+
+bool HybridStreamEncryptor::begin(ByteSink& out,
+                                  const unsigned char recipient_ed25519_public[32],
+                                  const unsigned char recipient_mlkem_public[MLKEM768_EK_BYTES],
+                                  unsigned char payload_type, std::string& error,
+                                  unsigned char cipher, size_t chunk_len) {
+#ifndef PKCRYPT_HAS_MLKEM
+    (void)out; (void)recipient_ed25519_public; (void)recipient_mlkem_public;
+    (void)payload_type; (void)cipher; (void)chunk_len;
+    error = NO_MLKEM;
+    return false;
+#else
+    wipe();
+    if (cipher != CIPHER_AES && cipher != CIPHER_XCHACHA20) { error = "unsupported cipher"; return false; }
+    if (payload_type != PAYLOAD_FILE && payload_type != PAYLOAD_ARCHIVE) { error = "unsupported payload type"; return false; }
+    if (chunk_len == 0 || chunk_len > MAX_ACCEPTED_CHUNK_LEN) { error = "chunk_len must be between 1 and 16 MiB"; return false; }
+    if (cipher == CIPHER_AES && !aes256gcm_ready(error)) return false;
+    is_aes_ = (cipher == CIPHER_AES);
+    nonce_len_ = is_aes_ ? NONCE_BYTES_AES : NONCE_BYTES_XC;
+    chunk_len_ = chunk_len;
+    index_ = 0;
+
+    // X25519 half: ephemeral ECDH with the recipient's converted Ed25519 key.
+    unsigned char recipient_x[32];
+    Ed25519Key recipient;
+    std::memcpy(recipient.public_key, recipient_ed25519_public, 32);
+    if (!to_curve25519(recipient, recipient_x, nullptr, error)) return false;
+    unsigned char eph_pk[32], eph_sk[32], ss_x[32];
+    crypto_box_keypair(eph_pk, eph_sk);
+    int rc = crypto_scalarmult(ss_x, eph_sk, recipient_x);
+    sodium_memzero(eph_sk, sizeof eph_sk);
+    if (rc != 0) { error = "X25519 ECDH failed"; return false; }
+
+    // ML-KEM-768 half: encapsulate to the recipient's encapsulation key.
+    unsigned char kem_ct[MLKEM768_CT_BYTES], ss_kem[MLKEM_SS_BYTES];
+    size_t ct_len = sizeof kem_ct, ss_len = sizeof ss_kem;
+    EVP_PKEY* ek = mlkem_key(OSSL_PKEY_PARAM_PUB_KEY, recipient_mlkem_public,
+                             MLKEM768_EK_BYTES, EVP_PKEY_PUBLIC_KEY);
+    EVP_PKEY_CTX* ctx = ek ? EVP_PKEY_CTX_new_from_pkey(nullptr, ek, nullptr) : nullptr;
+    bool kem_ok = ctx && EVP_PKEY_encapsulate_init(ctx, nullptr) > 0 &&
+                  EVP_PKEY_encapsulate(ctx, kem_ct, &ct_len, ss_kem, &ss_len) > 0 &&
+                  ct_len == MLKEM768_CT_BYTES && ss_len == MLKEM_SS_BYTES;
+    EVP_PKEY_CTX_free(ctx);
+    EVP_PKEY_free(ek);
+    if (!kem_ok) {
+        sodium_memzero(ss_x, sizeof ss_x);
+        error = ek ? "ML-KEM-768 encapsulation failed" : "malformed ML-KEM-768 public key";
+        return false;
+    }
+
+    derive_hybrid_key(ss_x, ss_kem, eph_pk, recipient_x, kem_ct, recipient_mlkem_public, key_);
+    sodium_memzero(ss_x, sizeof ss_x);
+    sodium_memzero(ss_kem, sizeof ss_kem);
+
+    randombytes_buf(base_nonce_, nonce_len_);
+    aad_.clear();
+    aad_.insert(aad_.end(), PKCRYPT_MAGIC_HYBRID, PKCRYPT_MAGIC_HYBRID + MAGIC_BYTES);
+    aad_.push_back(cipher);
+    aad_.push_back(payload_type);
+    aad_.insert(aad_.end(), eph_pk, eph_pk + EPH_PUB_BYTES);
+    aad_.insert(aad_.end(), kem_ct, kem_ct + MLKEM768_CT_BYTES);
+    aad_.insert(aad_.end(), base_nonce_, base_nonce_ + nonce_len_);
+    push_be32(aad_, static_cast<uint32_t>(chunk_len));
+    if (!out.write(aad_.data(), aad_.size(), error)) { wipe(); return false; }
+    aad_.push_back(FLAG_MORE);
+
+    out_ = &out;
+    pending_.clear();
+    pending_.reserve(chunk_len);
+    sealed_.resize(chunk_len + TAG_BYTES);
+    active_ = true;
+    return true;
+#endif
+}
+
+bool HybridStreamDecryptor::begin(ByteSource& in, const unsigned char recipient_ed25519_seed[32],
+                                  const unsigned char recipient_ed25519_public[32],
+                                  std::string& error) {
+#ifndef PKCRYPT_HAS_MLKEM
+    (void)in; (void)recipient_ed25519_seed; (void)recipient_ed25519_public;
+    error = NO_MLKEM;
+    return false;
+#else
+    unsigned char prefix[MAGIC_BYTES + CIPHER_BYTES + PAYLOAD_BYTES];
+    long long got = read_full(in, prefix, sizeof prefix, error);
+    if (got < 0) return false;
+    if (got < static_cast<long long>(MAGIC_BYTES) ||
+        std::memcmp(prefix, PKCRYPT_MAGIC_HYBRID, MAGIC_BYTES) != 0) {
+        error = "not a post-quantum hybrid PKCrypt file (bad header)";
+        return false;
+    }
+    if (got < static_cast<long long>(sizeof prefix)) { error = "encrypted payload too short or corrupt"; return false; }
+    const unsigned char cipher = prefix[MAGIC_BYTES];
+    payload_type_ = prefix[MAGIC_BYTES + CIPHER_BYTES];
+    if (cipher == CIPHER_AES) { is_aes_ = true; nonce_len_ = NONCE_BYTES_AES; }
+    else if (cipher == CIPHER_XCHACHA20) { is_aes_ = false; nonce_len_ = NONCE_BYTES_XC; }
+    else { error = "unsupported cipher"; return false; }
+    if (payload_type_ != PAYLOAD_FILE && payload_type_ != PAYLOAD_ARCHIVE) { error = "unsupported payload type"; return false; }
+
+    unsigned char rest[EPH_PUB_BYTES + MLKEM768_CT_BYTES + NONCE_BYTES_XC + CHUNK_LEN_BYTES];
+    const size_t rest_len = EPH_PUB_BYTES + MLKEM768_CT_BYTES + nonce_len_ + CHUNK_LEN_BYTES;
+    got = read_full(in, rest, rest_len, error);
+    if (got < 0) return false;
+    if (got < static_cast<long long>(rest_len)) { error = "encrypted payload too short or corrupt"; return false; }
+    const unsigned char* eph_pub = rest;
+    const unsigned char* kem_ct = rest + EPH_PUB_BYTES;
+    std::memcpy(base_nonce_, kem_ct + MLKEM768_CT_BYTES, nonce_len_);
+    uint32_t chunk_len;
+    read_be32(kem_ct + MLKEM768_CT_BYTES + nonce_len_, chunk_len);
+    if (chunk_len == 0) { error = "invalid chunk size in header"; return false; }
+    if (chunk_len > MAX_ACCEPTED_CHUNK_LEN) { error = "chunk size in header too large (limit 16 MiB)"; return false; }
+    chunk_len_ = chunk_len;
+    if (is_aes_ && !aes256gcm_ready(error)) return false;
+
+    // X25519 half.
+    unsigned char recipient_x[32], recipient_x_sk[32], ss_x[32];
+    Ed25519Key recipient;
+    std::memcpy(recipient.public_key, recipient_ed25519_public, 32);
+    std::memcpy(recipient.private_key, recipient_ed25519_seed, 32);
+    recipient.has_private = true;
+    bool ok = to_curve25519(recipient, recipient_x, recipient_x_sk, error);
+    sodium_memzero(recipient.private_key, sizeof recipient.private_key);
+    if (!ok) return false;
+    int rc = crypto_scalarmult(ss_x, recipient_x_sk, eph_pub);
+    sodium_memzero(recipient_x_sk, sizeof recipient_x_sk);
+    if (rc != 0) { error = DECRYPT_FAILED; return false; }
+
+    // ML-KEM-768 half. Implicit rejection: a wrong key or tampered ciphertext
+    // gives an unrelated secret, and the first chunk then fails to verify.
+    unsigned char ek[MLKEM768_EK_BYTES], ss_kem[MLKEM_SS_BYTES];
+    size_t ss_len = sizeof ss_kem;
+    EVP_PKEY* kem = mlkem_from_ed25519_seed(recipient_ed25519_seed);
+    EVP_PKEY_CTX* ctx = kem ? EVP_PKEY_CTX_new_from_pkey(nullptr, kem, nullptr) : nullptr;
+    ok = ctx && mlkem_public_bytes(kem, ek) &&
+         EVP_PKEY_decapsulate_init(ctx, nullptr) > 0 &&
+         EVP_PKEY_decapsulate(ctx, ss_kem, &ss_len, kem_ct, MLKEM768_CT_BYTES) > 0 &&
+         ss_len == MLKEM_SS_BYTES;
+    EVP_PKEY_CTX_free(ctx);
+    EVP_PKEY_free(kem);
+    if (!ok) { sodium_memzero(ss_x, sizeof ss_x); error = "ML-KEM-768 decapsulation failed"; return false; }
+
+    derive_hybrid_key(ss_x, ss_kem, eph_pub, recipient_x, kem_ct, ek, key_);
+    sodium_memzero(ss_x, sizeof ss_x);
+    sodium_memzero(ss_kem, sizeof ss_kem);
+
+    aad_.assign(prefix, prefix + sizeof prefix);
+    aad_.insert(aad_.end(), rest, rest + rest_len);
+    aad_.push_back(FLAG_MORE);
+    in_ = &in;
+    index_ = 0;
+    return true;
+#endif
 }
 
 } // namespace pkcrypt

@@ -126,7 +126,7 @@ def test_oversized_file_refused_before_packing(keys, tmp_path, tool):
     with open(lib / "huge.bak", "wb") as f:
         f.truncate(5 * 1024 ** 3)                    # sparse: no disk space used
     t0 = time.monotonic()
-    r = cli(tool, "encrypt", keys["pub"], lib)
+    r = cli(tool, "encrypt", "--classic", keys["pub"], lib)
     assert time.monotonic() - t0 < 10
     assert r.returncode == 1, r.stderr
     assert "too large" in r.stderr and "ZIP64" in r.stderr and "huge.bak" in r.stderr
@@ -141,7 +141,7 @@ def test_python_member_limit_is_2gib(keys, tmp_path):
     lib.mkdir()
     with open(lib / "big", "wb") as f:
         f.truncate(zipfile.ZIP64_LIMIT + 1)
-    r = cli("py", "encrypt", keys["pub"], lib)
+    r = cli("py", "encrypt", "--classic", keys["pub"], lib)
     assert r.returncode == 1 and "limit 2 GiB" in r.stderr, r.stderr
     assert not (tmp_path / "lib.pkcrypt").exists() and leftovers(tmp_path) == []
 
@@ -161,11 +161,11 @@ def test_skip_large_leaves_out_big_files(keys, tmp_path, tool):
     (lib / "sql" / "restore.sql").write_text("RESTORE DATABASE x;")
     with open(lib / "backups" / "db.bak", "wb") as f:
         f.truncate(_MEMBER_LIMIT[tool] + 1)              # sparse, just over the limit
-    r = cli(tool, "encrypt", keys["pub"], lib)
+    r = cli(tool, "encrypt", "--classic", keys["pub"], lib)
     assert r.returncode == 1 and "--skip-large" in r.stderr and "\\x0a" not in r.stderr
     assert not (tmp_path / "lib.pkcrypt").exists()
     t0 = time.monotonic()
-    r = cli(tool, "encrypt", keys["pub"], lib, "--skip-large")
+    r = cli(tool, "encrypt", "--classic", keys["pub"], lib, "--skip-large")
     assert time.monotonic() - t0 < 10                  # never read the big file
     assert r.returncode == 0, r.stderr
     assert "skipped backups/db.bak" in r.stderr and "NOT in" in r.stderr
@@ -184,7 +184,7 @@ def test_output_inside_source_is_not_packed(keys, tmp_path, tool):
     lib.mkdir()
     (lib / "f").write_text("x")
     cmd = [sys.executable, "-m", "pkcrypt_lib"] if tool == "py" else [str(BIN)]
-    r = subprocess.run([*cmd, "encrypt", keys["pub"], ".", "inside.pkcrypt"],
+    r = subprocess.run([*cmd, "encrypt", "--classic", keys["pub"], ".", "inside.pkcrypt"],
                        cwd=lib, capture_output=True, text=True,
                        env=dict(os.environ, PYTHONPATH=str(ROOT)))
     assert r.returncode == 0, r.stderr
@@ -196,7 +196,7 @@ def test_output_inside_source_is_not_packed(keys, tmp_path, tool):
 @pytest.mark.parametrize("tool", TOOLS)
 def test_too_many_entries_refused_before_packing(keys, tmp_path, over_entries_lib, tool):
     out = tmp_path / "lib.pkcrypt"
-    r = cli(tool, "encrypt", keys["pub"], over_entries_lib, out)
+    r = cli(tool, "encrypt", "--classic", keys["pub"], over_entries_lib, out)
     assert r.returncode == 1, r.stderr
     assert "too many files" in r.stderr and "65534" in r.stderr
     assert not out.exists() and leftovers(tmp_path) == []
@@ -207,7 +207,7 @@ def test_max_entries_round_trip(keys, tmp_path, max_entries_lib, enc, dec):
     """At exactly the limit, an archive one tool writes the other can read
     (the C++ writer used to allow 65535, which its own reader then refused)."""
     container = tmp_path / "lib.pkcrypt"
-    r = cli(enc, "encrypt", keys["pub"], max_entries_lib, container)
+    r = cli(enc, "encrypt", "--classic", keys["pub"], max_entries_lib, container)
     assert r.returncode == 0, r.stderr
     dest = tmp_path / "out"
     r = cli(dec, "decrypt", keys["priv"], container, dest)
@@ -227,7 +227,7 @@ def test_folder_roundtrip(keys, tmp_path, enc, dec):
     make_library(lib)
     (lib / "link").symlink_to("docs/README.md")
 
-    r = cli(enc, "encrypt", keys["pub"], f"{lib}/")     # trailing slash on purpose
+    r = cli(enc, "encrypt", "--classic", keys["pub"], f"{lib}/")     # trailing slash on purpose
     assert r.returncode == 0, r.stderr
     assert "skipped link" in r.stderr
     container = tmp_path / "library.pkcrypt"
@@ -254,7 +254,7 @@ def test_folder_roundtrip(keys, tmp_path, enc, dec):
 def test_empty_folder_and_multichunk(keys, tmp_path, enc, dec):
     empty = tmp_path / "empty"
     empty.mkdir()
-    assert cli(enc, "encrypt", keys["pub"], empty).returncode == 0
+    assert cli(enc, "encrypt", "--classic", keys["pub"], empty).returncode == 0
     assert cli(dec, "decrypt", keys["priv"], tmp_path / "empty.pkcrypt",
                tmp_path / "empty.out").returncode == 0
     assert tree(tmp_path / "empty.out") == {}
@@ -264,7 +264,7 @@ def test_empty_folder_and_multichunk(keys, tmp_path, enc, dec):
     big.mkdir()
     (big / "a.bin").write_bytes(os.urandom(2 * 1024 * 1024 + 123))
     (big / "b.txt").write_bytes(b"hello\n" * 100_000)
-    assert cli(enc, "encrypt", keys["pub"], big).returncode == 0
+    assert cli(enc, "encrypt", "--classic", keys["pub"], big).returncode == 0
     assert cli(dec, "decrypt", keys["priv"], tmp_path / "big.pkcrypt",
                tmp_path / "big.out").returncode == 0
     assert tree(tmp_path / "big.out") == tree(big)
@@ -276,7 +276,7 @@ def test_zip_file_is_not_extracted(keys, tmp_path, tool):
     z = tmp_path / "data.zip"
     with zipfile.ZipFile(z, "w") as zf:
         zf.writestr("inner.txt", "x")
-    assert cli(tool, "encrypt", keys["pub"], z, tmp_path / "data.pkcrypt").returncode == 0
+    assert cli(tool, "encrypt", "--classic", keys["pub"], z, tmp_path / "data.pkcrypt").returncode == 0
     out = tmp_path / "data.out"
     assert cli(tool, "decrypt", keys["priv"], tmp_path / "data.pkcrypt", out).returncode == 0
     assert out.is_file() and out.read_bytes() == z.read_bytes()
@@ -301,7 +301,7 @@ def test_existing_destination_refused(keys, tmp_path, tool):
     lib = tmp_path / "lib"
     lib.mkdir()
     (lib / "f").write_text("new")
-    assert cli(tool, "encrypt", keys["pub"], lib).returncode == 0
+    assert cli(tool, "encrypt", "--classic", keys["pub"], lib).returncode == 0
     dest = tmp_path / "dest"
     dest.mkdir()                                        # even an EMPTY folder
     r = cli(tool, "decrypt", keys["priv"], tmp_path / "lib.pkcrypt", dest)
@@ -315,13 +315,13 @@ def test_default_output_names(keys, tmp_path, tool):
     lib = tmp_path / "photos"
     lib.mkdir()
     (lib / "a.jpg").write_bytes(b"jpeg")
-    assert cli(tool, "encrypt", keys["pub"], f"{lib}/").returncode == 0
+    assert cli(tool, "encrypt", "--classic", keys["pub"], f"{lib}/").returncode == 0
     lib.rename(tmp_path / "photos.orig")
     assert cli(tool, "decrypt", keys["priv"], tmp_path / "photos.pkcrypt").returncode == 0
     assert (tmp_path / "photos" / "a.jpg").read_bytes() == b"jpeg"
     # "." has no usable name: an explicit output path is required.
     r = subprocess.run([*([sys.executable, "-m", "pkcrypt_lib"] if tool == "py" else [str(BIN)]),
-                        "encrypt", keys["pub"], "."], cwd=lib.parent / "photos",
+                        "encrypt", "--classic", keys["pub"], "."], cwd=lib.parent / "photos",
                        capture_output=True, text=True,
                        env=dict(os.environ, PYTHONPATH=str(ROOT)))
     assert r.returncode != 0 and "output path" in r.stderr
@@ -500,7 +500,7 @@ def test_cpp_memory_stays_flat(keys, tmp_path):
     limit_mb = 48
     for src in (big, folder):
         enc, out = tmp_path / f"{src.name}.pk", tmp_path / f"{src.name}.out"
-        assert _peak_rss_mb([BIN, "encrypt", keys["pub"], src, enc]) < limit_mb
+        assert _peak_rss_mb([BIN, "encrypt", "--classic", keys["pub"], src, enc]) < limit_mb
         assert _peak_rss_mb([BIN, "decrypt", keys["priv"], enc, out]) < limit_mb
     assert (tmp_path / "big.bin.out").read_bytes() == big.read_bytes()
     assert tree(tmp_path / "folder.out") == tree(folder)
@@ -573,7 +573,7 @@ def multichunk(tmp_path_factory, keys):
     containers = {}
     for tool in TOOLS:
         c = d / f"lib.{tool}.pkcrypt"
-        r = cli(tool, "encrypt", keys["pub"], lib, c)
+        r = cli(tool, "encrypt", "--classic", keys["pub"], lib, c)
         assert r.returncode == 0, r.stderr
         assert "6 files, 2 folders" in r.stdout
         containers[tool] = c.read_bytes()
@@ -658,7 +658,7 @@ def test_python_extraction_memory_bounded_on_compressible_data(keys, tmp_path):
         for _ in range(256):
             f.write(bytes(1 << 20))
     container, out = tmp_path / "zeros.pkcrypt", tmp_path / "out"
-    assert cli("cpp", "encrypt", keys["pub"], folder, container).returncode == 0
+    assert cli("cpp", "encrypt", "--classic", keys["pub"], folder, container).returncode == 0
     assert container.stat().st_size < 2 << 20
     assert _peak_rss_mb([sys.executable, "-m", "pkcrypt_lib", "decrypt",
                          keys["priv"], container, out]) < 80
@@ -816,7 +816,7 @@ def test_salvage_hostile_archive_stays_safe(keys, tmp_path, tool, case):
 def test_exit_codes(keys, tmp_path, tool):
     src = tmp_path / "f.txt"
     src.write_text("hello")
-    assert cli(tool, "encrypt", keys["pub"], src).returncode == 0
+    assert cli(tool, "encrypt", "--classic", keys["pub"], src).returncode == 0
     container = tmp_path / "f.txt.pkcrypt"
     bad_key = tmp_path / "not_a_key"
     bad_key.write_text("garbage")
@@ -949,7 +949,7 @@ def test_control_char_name_rejected_on_encrypt(keys, tmp_path, tool):
     except OSError:
         pytest.skip("filesystem rejects control chars in names")
     r = subprocess.run([*([sys.executable, "-m", "pkcrypt_lib"] if tool == "py" else [str(BIN)]),
-                        "encrypt", str(keys["pub"]), str(lib), str(tmp_path / "out.pkcrypt")],
+                        "encrypt", "--classic", str(keys["pub"]), str(lib), str(tmp_path / "out.pkcrypt")],
                        capture_output=True, cwd=ROOT)
     assert r.returncode != 0
     assert b"control character" in r.stderr and b"\x09" not in r.stderr   # shown as \x09

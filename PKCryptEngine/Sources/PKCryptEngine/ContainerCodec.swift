@@ -8,6 +8,8 @@ import Foundation
 public enum ContainerCodec {
     public static let magic: [UInt8] = Array("PKCRYPT\u{02}".utf8)   // 8 bytes (Ed25519 v2)
     public static let magicRSA: [UInt8] = Array("PKCRYPT\u{03}".utf8) // 8 bytes (RSA v3)
+    /// 8 bytes: quantum-safe hybrid v4 (X25519 + ML-KEM-768), the `.pqc` format.
+    public static let magicHybrid: [UInt8] = Array("PKCRYPT\u{04}".utf8)
     public static let magicBytes = 8
     public static let cipherBytes = 1
     public static let payloadBytes = 1
@@ -35,6 +37,18 @@ public enum ContainerCodec {
 
     public static let hkdfSalt = Data("PKCrypt".utf8)
     public static let hkdfInfoV2 = Data("PKCrypt/v2/x25519-ecdh+aead".utf8)
+
+    // Quantum-safe hybrid (v4) — matches pkcrypt_lib/core.py byte for byte.
+    public static let mlkemPublicBytes = 1184           // ML-KEM-768 encapsulation key
+    public static let mlkemCiphertextBytes = 1088       // ML-KEM-768 ciphertext
+    public static let hybridPublicKeyType = "pkcrypt-hybrid-v1"   // .pqpub line prefix
+    public static let hkdfInfoV4 = Data("PKCrypt/v4/x25519+mlkem768+aead".utf8)
+    public static let hkdfInfoMLKEMSeed = Data("PKCrypt/v4/mlkem768-seed".utf8)
+
+    /// Default encrypted-file extensions: quantum-safe files are `.pqc`
+    /// ("Post Quantum Crypt"); plain Ed25519 / RSA files keep `.pkcrypt`.
+    public static let quantumSafeExtension = "pqc"
+    public static let classicExtension = "pkcrypt"
 
     public static func nonceLen(forCipher cipher: UInt8) throws -> Int {
         switch cipher {
@@ -255,5 +269,81 @@ public struct RSAHeader: Sendable, Equatable {
         return try RSAHeader(cipher: cipher, payloadType: payloadType, alg: alg,
                              wrappedKey: Data(wrapped), baseNonce: Data(baseNonce),
                              chunkLen: chunkLen, modulusBytes: modulusBytes)
+    }
+}
+
+/// A parsed/built v4 quantum-safe hybrid header (the `.pqc` format). Matches
+/// pkcrypt_lib/core.py `HybridEncryptor`/`HybridDecryptor`: magic PKCRYPT\\x04 |
+/// cipher | payload | eph_pub(32) | kem_ct(1088) | base_nonce | chunk_len(4, BE).
+public struct HybridHeader: Sendable, Equatable {
+    public let cipher: UInt8
+    public let payloadType: UInt8
+    public let ephemeralPublicKey: Data   // 32 bytes X25519
+    public let kemCiphertext: Data        // 1088 bytes ML-KEM-768
+    public let baseNonce: Data            // 12 (AES) / 24 (XChaCha)
+    public let chunkLen: UInt32
+
+    public static func headerSize(nonceLen: Int) -> Int {
+        ContainerCodec.prefixBytes + ContainerCodec.ephPubBytes
+            + ContainerCodec.mlkemCiphertextBytes + nonceLen + ContainerCodec.chunkLenBytes
+    }
+
+    public init(cipher: UInt8, payloadType: UInt8, ephemeralPublicKey: Data,
+                kemCiphertext: Data, baseNonce: Data, chunkLen: UInt32) throws {
+        let nonceLen = try ContainerCodec.nonceLen(forCipher: cipher)
+        guard payloadType == ContainerCodec.payloadFile || payloadType == ContainerCodec.payloadArchive else {
+            throw EngineError.unsupportedFormat("unsupported payload type: \(payloadType)")
+        }
+        guard ephemeralPublicKey.count == ContainerCodec.ephPubBytes,
+              kemCiphertext.count == ContainerCodec.mlkemCiphertextBytes,
+              baseNonce.count == nonceLen else {
+            throw EngineError.unsupportedFormat("encrypted payload too short or corrupt")
+        }
+        try V2Header.validateChunkLen(chunkLen)
+        self.cipher = cipher
+        self.payloadType = payloadType
+        self.ephemeralPublicKey = ephemeralPublicKey
+        self.kemCiphertext = kemCiphertext
+        self.baseNonce = baseNonce
+        self.chunkLen = chunkLen
+    }
+
+    /// The exact wire header bytes (also the AAD base for every chunk).
+    public var bytes: Data {
+        var d = Data(ContainerCodec.magicHybrid)
+        d.append(cipher)
+        d.append(payloadType)
+        d.append(ephemeralPublicKey)
+        d.append(kemCiphertext)
+        d.append(baseNonce)
+        var cl = chunkLen.bigEndian
+        withUnsafeBytes(of: &cl) { d.append(contentsOf: $0) }
+        return d
+    }
+
+    /// Parse an untrusted v4 header, validating every field before use.
+    public static func parse(_ data: Data) throws -> HybridHeader {
+        guard data.count >= ContainerCodec.prefixBytes else {
+            throw EngineError.unsupportedFormat("encrypted payload too short or corrupt")
+        }
+        guard Array(data.prefix(ContainerCodec.magicBytes)) == ContainerCodec.magicHybrid else {
+            throw EngineError.unsupportedFormat("not a PKCrypt file (bad header)")
+        }
+        let base = data.startIndex
+        let cipher = data[base + ContainerCodec.magicBytes]
+        let payloadType = data[base + ContainerCodec.magicBytes + 1]
+        let nonceLen = try ContainerCodec.nonceLen(forCipher: cipher)
+        guard data.count >= headerSize(nonceLen: nonceLen) else {
+            throw EngineError.unsupportedFormat("encrypted payload too short or corrupt")
+        }
+        var off = base + ContainerCodec.prefixBytes
+        let eph = data[off ..< off + ContainerCodec.ephPubBytes]; off += ContainerCodec.ephPubBytes
+        let ct = data[off ..< off + ContainerCodec.mlkemCiphertextBytes]; off += ContainerCodec.mlkemCiphertextBytes
+        let nonce = data[off ..< off + nonceLen]; off += nonceLen
+        let chunkLen = data[off ..< off + ContainerCodec.chunkLenBytes]
+            .withUnsafeBytes { $0.loadUnaligned(as: UInt32.self) }.bigEndian
+        return try HybridHeader(cipher: cipher, payloadType: payloadType,
+                                ephemeralPublicKey: Data(eph), kemCiphertext: Data(ct),
+                                baseNonce: Data(nonce), chunkLen: chunkLen)
     }
 }

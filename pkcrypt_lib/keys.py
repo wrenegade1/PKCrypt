@@ -12,6 +12,8 @@ decryption needs the matching *private* key (which may be passphrase-protected).
 
 from __future__ import annotations
 
+import base64
+import binascii
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Union
@@ -25,10 +27,37 @@ class KeyError_(Exception):
 
 
 @dataclass(frozen=True)
+class HybridPublicKey:
+    """A post-quantum hybrid recipient key (see ``pkcrypt pq-pubkey``)."""
+    ed25519_public: bytes           # 32 bytes
+    mlkem_public: bytes             # 1184-byte ML-KEM-768 encapsulation key
+
+
+@dataclass(frozen=True)
 class PublicKey:
-    """A parsed recipient public key (Ed25519 or RSA)."""
-    type: str                       # "ed25519" | "rsa"
-    key: Union[ed25519.Ed25519PublicKey, rsa.RSAPublicKey]
+    """A parsed recipient public key (Ed25519, RSA or post-quantum hybrid)."""
+    type: str                       # "ed25519" | "rsa" | "hybrid"
+    key: Union[ed25519.Ed25519PublicKey, rsa.RSAPublicKey, HybridPublicKey]
+
+
+def _load_hybrid_public_key(path, data: bytes) -> PublicKey:
+    from . import core
+    fields = data.split()
+    try:
+        blob = base64.b64decode(fields[1], validate=True)
+        ed_pub, ek = core.split_hybrid_public_key(blob)
+        ed25519.Ed25519PublicKey.from_public_bytes(ed_pub)
+    except (IndexError, binascii.Error, ValueError):
+        raise KeyError_(f"could not parse hybrid public key {path!r}: "
+                        f"corrupt or truncated") from None
+    return PublicKey("hybrid", HybridPublicKey(ed_pub, ek))
+
+
+def format_hybrid_public_key(blob: bytes, comment: str = "") -> str:
+    """One-line text form of a hybrid public key (the .pqpub file)."""
+    from . import core
+    line = f"{core.HYBRID_PUBKEY_TYPE} {base64.b64encode(blob).decode()}"
+    return f"{line} {comment}\n" if comment else line + "\n"
 
 
 @dataclass(frozen=True)
@@ -39,8 +68,12 @@ class PrivateKey:
 
 
 def load_public_key(path) -> PublicKey:
-    """Load a recipient's OpenSSH *public* key (id_ed25519.pub or id_rsa.pub)."""
+    """Load a recipient's public key: OpenSSH (id_ed25519.pub, id_rsa.pub) or a
+    post-quantum hybrid key (id_ed25519.pqpub)."""
+    from . import core
     data = Path(path).read_bytes()
+    if data.split(maxsplit=1)[:1] == [core.HYBRID_PUBKEY_TYPE.encode()]:
+        return _load_hybrid_public_key(path, data)
     try:
         key = serialization.load_ssh_public_key(data)
     except Exception as exc:  # ValueError / UnsupportedAlgorithm

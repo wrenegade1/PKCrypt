@@ -5,6 +5,34 @@ All notable changes to PKCrypt are documented here. This project follows
 
 ## [Unreleased]
 
+### Added (post-quantum)
+
+- **Post-quantum hybrid encryption** (X25519 + ML-KEM-768, NIST FIPS 203) in
+  Python and C++. `pkcrypt pq-pubkey <ed25519 private key>` writes a one-line
+  `.pqpub` public key. Files encrypted to it use the new `PKCRYPT\x04`
+  container and need both key exchanges broken to be read. The recipient
+  decrypts with the same OpenSSH private key; the ML-KEM-768 keypair is derived
+  from the Ed25519 seed with HKDF-SHA256. Requires `cryptography` with ML-KEM
+  (tested with 49.0) and, for C++, OpenSSL 3.5 or later.
+- **Quantum-safe by default.** `encrypt` refuses a plain Ed25519 or RSA key
+  and prints step-by-step instructions for the recipient to make a `.pqpub`. A
+  `.pqpub` next to the `.pub` (same name) is used automatically, after checking
+  it belongs to the same key. `--classic` still encrypts to a plain key, with a
+  warning that the file is not quantum-safe. **Breaking:** scripts that encrypt
+  to a plain `.pub` need `--classic` or a `.pqpub`.
+- **CryptFile Mac app and Swift engine support `.pqc`** (macOS 26+, CryptoKit
+  ML-KEM-768): encrypt to a `.pqpub` key, decrypt `.pqc` with the usual Ed25519
+  key, and make your own `.pqpub` (Decrypt tab → Create Quantum-Safe Public
+  Key…). Plain keys are refused unless "Encrypt without quantum protection" is
+  ticked. Verified byte-identical with the C++ binary (`.pqpub` and containers
+  both ways) and against the shared known-answer vectors.
+- **`.pqc` extension** ("Post Quantum Crypt") for quantum-safe files;
+  `--classic` files keep `.pkcrypt`. Decrypt strips either and reads the type
+  from the header, not the name.
+- **Tests:** `tests/test_hybrid.py` covers known-answer vectors for the key
+  derivation, round trips, wrong-key and header-tamper rejection, the CLI, and
+  C++ / Python interop in every direction.
+
 ### Changed
 
 - **Licensed under the Apache License 2.0.** Includes an explicit patent

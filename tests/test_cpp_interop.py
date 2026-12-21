@@ -147,7 +147,7 @@ def main() -> int:
 
         # --- A) C++ encrypt -> Python decrypt -------------------------------
         c2p = tmp / "c2p.pkcrypt"
-        r = run(str(BIN), "encrypt", pub, str(payload), str(c2p))
+        r = run(str(BIN), "encrypt", "--classic", pub, str(payload), str(c2p))
         check("C++ encrypt exits 0", r.returncode == 0, r.stderr)
         if r.returncode == 0:
             out = tmp / "c2p.out"
@@ -158,7 +158,7 @@ def main() -> int:
 
         # --- B) Python encrypt -> C++ decrypt -------------------------------
         p2c = tmp / "p2c.pkcrypt"
-        r = run(PY, "-m", "pkcrypt_lib", "encrypt", pub, str(payload), str(p2c))
+        r = run(PY, "-m", "pkcrypt_lib", "encrypt", "--classic", pub, str(payload), str(p2c))
         check("Python encrypt exits 0", r.returncode == 0, r.stderr)
         if r.returncode == 0:
             out = tmp / "p2c.out"
@@ -171,7 +171,7 @@ def main() -> int:
         cc = tmp / "cc.pkcrypt"
         inc = tmp / "cc.in"      # keep original present to force .decrypted path
         inc.write_bytes(payload.read_bytes())
-        r = run(str(BIN), "encrypt", pub, str(inc), str(cc))
+        r = run(str(BIN), "encrypt", "--classic", pub, str(inc), str(cc))
         check("C++ self-encrypt exits 0", r.returncode == 0, r.stderr)
         if r.returncode == 0:
             outc = tmp / "cc.out"
@@ -183,7 +183,7 @@ def main() -> int:
         # Encrypt for a DIFFERENT recipient, decrypt with the other private key.
         priv2, pub2 = make_test_keypair(tmp, "other@example", "other_ed25519")
         other = tmp / "other.pkcrypt"
-        run(str(BIN), "encrypt", pub2, str(payload), str(other))
+        run(str(BIN), "encrypt", "--classic", pub2, str(payload), str(other))
         r = run(str(BIN), "decrypt", priv, str(other), tmp / "e.out")
         check("C++ rejects wrong private key", r.returncode != 0,
               "unexpectedly decrypted!")
@@ -214,7 +214,7 @@ def main() -> int:
             for enc_name, dec_name in [("C++", "Python"), ("Python", "C++")]:
                 tag = f"{enc_name}->{dec_name} {label}"
                 ct = tmp / f"h_{len(data)}_{enc_name}.pkcrypt"
-                r = run(*tools[enc_name], "encrypt", pub, str(src), str(ct))
+                r = run(*tools[enc_name], "encrypt", "--classic", pub, str(src), str(ct))
                 if r.returncode != 0:
                     check(f"{tag} round-trip", False, r.stderr)
                     continue
@@ -243,7 +243,7 @@ def main() -> int:
 
         # C++ self round-trip with --passphrase.
         pp_ct = tmp / "pp_ct.pkcrypt"
-        r = run(str(BIN), "encrypt", ppub, str(prot_payload), str(pp_ct))
+        r = run(str(BIN), "encrypt", "--classic", ppub, str(prot_payload), str(pp_ct))
         check("passphrase: C++ encrypt exits 0", r.returncode == 0, r.stderr)
         pp_out = tmp / "pp_out.bin"
         code, _ = run_with_input(b"correct horse battery\n", str(BIN),
@@ -255,7 +255,7 @@ def main() -> int:
 
         # Cross-tool: Python encrypt -> C++ decrypt with --passphrase.
         pp_cross = tmp / "pp_cross.pkcrypt"
-        r = run(PY, "-m", "pkcrypt_lib", "encrypt", ppub, str(prot_payload),
+        r = run(PY, "-m", "pkcrypt_lib", "encrypt", "--classic", ppub, str(prot_payload),
                 str(pp_cross))
         pp_xout = tmp / "pp_xout.bin"
         code, _ = run_with_input(b"correct horse battery\n", str(BIN),
@@ -277,7 +277,7 @@ def main() -> int:
 
         # Wrong passphrase must fail, no output, on the C++ side.
         pp_bad = tmp / "pp_bad.pkcrypt"
-        r = run(str(BIN), "encrypt", ppub, str(prot_payload), str(pp_bad))
+        r = run(str(BIN), "encrypt", "--classic", ppub, str(prot_payload), str(pp_bad))
         pp_badout = tmp / "pp_bad.out"
         code, _ = run_with_input(b"wrong passphrase\n", str(BIN),
                                  "decrypt", "--passphrase", pprt, str(pp_bad),
@@ -287,7 +287,7 @@ def main() -> int:
 
         # Encrypted key without --passphrase must be rejected clearly.
         pp_none = tmp / "pp_none.pkcrypt"
-        r = run(str(BIN), "encrypt", ppub, str(prot_payload), str(pp_none))
+        r = run(str(BIN), "encrypt", "--classic", ppub, str(prot_payload), str(pp_none))
         pp_noneout = tmp / "pp_none.out"
         r = run(str(BIN), "decrypt", pprt, str(pp_none), str(pp_noneout))
         check("passphrase: protected key without --passphrase rejected",

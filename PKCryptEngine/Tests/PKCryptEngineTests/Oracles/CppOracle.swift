@@ -46,6 +46,6 @@ enum CppOracle {
 
     /// C++ oracle encrypts `input` for `pubKey` to `output`.
     static func encrypt(pubKey: URL, input: URL, output: URL) -> OracleOutcome {
-        run(["encrypt", pubKey.path, input.path, output.path], output: output)
+        run(["encrypt", "--classic", pubKey.path, input.path, output.path], output: output)
     }
 }

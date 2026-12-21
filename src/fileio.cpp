@@ -195,26 +195,26 @@ static bool file_exists(const std::string& path) {
     return stat(path.c_str(), &st) == 0;
 }
 
-std::string encrypted_output_path(const std::string& input_path) {
-    // "photos/" -> "photos.pkcrypt", not "photos/.pkcrypt".
+std::string encrypted_output_path(const std::string& input_path, const std::string& ext) {
+    // "photos/" -> "photos.pqc", not "photos/.pqc".
     std::string base = input_path;
     while (base.size() > 1 && base.back() == '/') base.pop_back();
-    return base + ".pkcrypt";
+    return base + ext;
 }
 
 std::string decrypted_output_path(const std::string& input_path) {
-    // If the input ends in .pkcrypt, strip it; otherwise append ".decrypted".
-    const std::string suffix = ".pkcrypt";
-    std::string cand;
-    if (input_path.size() >= suffix.size() &&
-        input_path.compare(input_path.size() - suffix.size(), suffix.size(),
-                           suffix) == 0) {
-        cand = input_path.substr(0, input_path.size() - suffix.size());
-        if (!cand.empty() && !file_exists(cand)) return cand;
-        cand = input_path + ".decrypted";
-    } else {
-        cand = input_path + ".decrypted";
+    // If the input ends in .pqc or .pkcrypt, strip it; otherwise append ".decrypted".
+    for (const char* ext : {QUANTUM_SAFE_EXT, CLASSIC_EXT}) {
+        const std::string suffix = ext;
+        if (input_path.size() >= suffix.size() &&
+            input_path.compare(input_path.size() - suffix.size(), suffix.size(),
+                               suffix) == 0) {
+            std::string cand = input_path.substr(0, input_path.size() - suffix.size());
+            if (!cand.empty() && !file_exists(cand)) return cand;
+            break;
+        }
     }
+    std::string cand = input_path + ".decrypted";
     // Avoid clobbering by appending a numeric suffix if needed.
     return unused_path(cand);
 }

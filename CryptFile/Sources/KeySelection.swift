@@ -19,13 +19,17 @@ enum KeySelection {
     /// throws `EngineError.keyError` (D-07 / D-13) — never `authFailure`.
     static func detectAndParsePublic(_ data: Data) throws -> CryptRecipient {
         let first = String(decoding: data.prefix(64), as: UTF8.self)
+        if first.hasPrefix(ContainerCodec.hybridPublicKeyType) {
+            // A quantum-safe .pqpub key (made with `pkcrypt pq-pubkey` or this app).
+            return .hybrid(try KeyMaterial.parseHybridPublic(data))
+        }
         if first.hasPrefix("ssh-ed25519") {
             return .ed25519(try KeyMaterial.parseEd25519Public(data))
         }
         if first.hasPrefix("ssh-rsa") {
             return .rsa(try KeyMaterial.parseRSAPublic(data))
         }
-        throw EngineError.keyError("unsupported key type — expected an OpenSSH Ed25519 or RSA key")
+        throw EngineError.keyError("unsupported key type — expected a quantum-safe .pqpub key, or an OpenSSH Ed25519 or RSA key")
     }
 
     /// Parse an OpenSSH *private* key blob and return the normalized
@@ -106,7 +110,8 @@ enum KeySelection {
         let text = String(decoding: data, as: UTF8.self)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let parts = text.split(separator: " ").map(String.init)
-        if parts.count >= 2, parts[0] == "ssh-ed25519" || parts[0] == "ssh-rsa",
+        if parts.count >= 2,
+           parts[0] == "ssh-ed25519" || parts[0] == "ssh-rsa" || parts[0] == ContainerCodec.hybridPublicKeyType,
            let b64 = Data(base64Encoded: parts[1]) {
             return b64
         }
