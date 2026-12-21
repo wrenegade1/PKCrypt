@@ -32,6 +32,19 @@ BIN = ROOT / "pkcrypt"
 PY = [sys.executable, "-m", "pkcrypt_lib"]
 needs_cpp = pytest.mark.skipif(not BIN.exists(), reason="C++ binary not built (run make)")
 
+
+def _cpp_has_mlkem() -> bool:
+    if not BIN.exists():
+        return False
+    out = subprocess.run([str(BIN), "version"], capture_output=True, text=True).stdout
+    return "ML-KEM-768): yes" in out
+
+
+# C++ tests that need ML-KEM: a binary built against OpenSSL < 3.5 (e.g. the
+# Ubuntu CI runner's 3.0) supports only --classic, by design.
+needs_cpp_pq = pytest.mark.skipif(not _cpp_has_mlkem(),
+                                  reason="C++ binary lacks ML-KEM (OpenSSL < 3.5)")
+
 # Known-answer vectors for the Ed25519 seed bytes(range(32)). They pin down the
 # ML-KEM key derivation: changing it would orphan every published .pqpub file.
 KAT_SEED = bytes(range(32))
@@ -154,6 +167,8 @@ def test_cli_hybrid_has_no_quantum_warning(alice, tmp_path):
 TOOLS = {"py": PY, "cpp": [BIN]}
 both_tools = pytest.mark.parametrize(
     "tool", ["py", pytest.param("cpp", marks=needs_cpp)])
+both_tools_pq = pytest.mark.parametrize(
+    "tool", ["py", pytest.param("cpp", marks=needs_cpp_pq)])
 
 
 def _plain_ed25519(tmp_path, name="bob"):
@@ -211,7 +226,7 @@ def test_classic_flag_warns_and_makes_classic_file(tool, tmp_path):
     assert (tmp_path / "f.pkcrypt").read_bytes()[:8] == b"PKCRYPT\x02"
 
 
-@both_tools
+@both_tools_pq
 def test_pqpub_beside_pub_used_automatically(tool, alice, tmp_path):
     src = tmp_path / "f.txt"
     src.write_bytes(b"hello")
@@ -254,7 +269,7 @@ def test_cli_pq_pubkey_with_passphrase(tmp_path, monkeypatch):
 
 # --- C++ interop ----------------------------------------------------------
 
-@needs_cpp
+@needs_cpp_pq
 def test_cpp_pqpub_identical_and_matches_kat(tmp_path):
     priv = tmp_path / "kat"
     _write_openssh_key(priv, ed25519.Ed25519PrivateKey.from_private_bytes(KAT_SEED), "kat")
@@ -266,7 +281,7 @@ def test_cpp_pqpub_identical_and_matches_kat(tmp_path):
     assert hashlib.sha256(blob).hexdigest() == KAT_HYBRID_PUB_SHA256
 
 
-@needs_cpp
+@needs_cpp_pq
 @pytest.mark.parametrize("folder", [False, True])
 @pytest.mark.parametrize("enc_tool,dec_tool", [("py", "cpp"), ("cpp", "py"), ("cpp", "cpp")])
 def test_cpp_interop(alice, tmp_path, folder, enc_tool, dec_tool):
@@ -292,7 +307,7 @@ def test_cpp_interop(alice, tmp_path, folder, enc_tool, dec_tool):
         assert out.read_bytes() == src.read_bytes()
 
 
-@needs_cpp
+@needs_cpp_pq
 def test_cpp_rejects_wrong_key_and_tamper(alice, tmp_path):
     src = tmp_path / "f"
     src.write_bytes(b"secret")
@@ -310,7 +325,7 @@ def test_cpp_rejects_wrong_key_and_tamper(alice, tmp_path):
 
 # --- file names: .pqc for quantum-safe, .pkcrypt for --classic -------------
 
-@both_tools
+@both_tools_pq
 def test_default_extensions(tool, alice, tmp_path):
     for name, classic, ext in (("q.txt", False, ".pqc"), ("c.txt", True, ".pkcrypt")):
         src = tmp_path / name
@@ -326,7 +341,7 @@ def test_default_extensions(tool, alice, tmp_path):
         assert src.read_bytes() == b"data " + name.encode()
 
 
-@both_tools
+@both_tools_pq
 def test_folder_gets_pqc(tool, alice, tmp_path):
     d = tmp_path / "photos"
     d.mkdir()

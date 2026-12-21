@@ -310,6 +310,9 @@ constexpr char HYBRID_PUBKEY_TYPE[] = "pkcrypt-hybrid-v1";
 constexpr char HKDF_INFO_V4[] = "PKCrypt/v4/x25519+mlkem768+aead";
 constexpr char HKDF_INFO_MLKEM_SEED[] = "PKCrypt/v4/mlkem768-seed";
 
+// True if this build has ML-KEM-768 (OpenSSL 3.5+), i.e. supports .pqc files.
+bool mlkem_available();
+
 // The recipient's ML-KEM-768 encapsulation key, derived from the Ed25519 seed
 // in `key` (which must hold its private half).
 bool derive_mlkem_public(const Ed25519Key& key, unsigned char ek[MLKEM768_EK_BYTES],

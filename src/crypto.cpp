@@ -20,8 +20,10 @@
 #include <openssl/core_names.h>
 #include <openssl/param_build.h>
 #include <openssl/opensslv.h>
-#if OPENSSL_VERSION_NUMBER >= 0x30500000L
-#define PKCRYPT_HAS_MLKEM 1     // ML-KEM (FIPS 203) arrived in OpenSSL 3.5
+// ML-KEM (FIPS 203) arrived in OpenSSL 3.5. -DPKCRYPT_NO_MLKEM builds without it
+// (as on an older OpenSSL), to test that path.
+#if OPENSSL_VERSION_NUMBER >= 0x30500000L && !defined(PKCRYPT_NO_MLKEM)
+#define PKCRYPT_HAS_MLKEM 1
 #endif
 #endif
 
@@ -906,6 +908,14 @@ bool mlkem_public_bytes(EVP_PKEY* pkey, unsigned char ek[MLKEM768_EK_BYTES]) {
 #endif
 
 } // namespace
+
+bool mlkem_available() {
+#ifdef PKCRYPT_HAS_MLKEM
+    return true;
+#else
+    return false;
+#endif
+}
 
 bool derive_mlkem_public(const Ed25519Key& key, unsigned char ek[MLKEM768_EK_BYTES],
                          std::string& error) {

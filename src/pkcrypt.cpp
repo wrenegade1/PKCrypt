@@ -686,7 +686,9 @@ int main(int argc, char** argv) {
     if (cmd == "decrypt")    return cmd_decrypt(args);
     if (cmd == "pq-pubkey")  return cmd_pq_pubkey(args);
     if (cmd == "version") {
-        std::cout << "PKCrypt " << PKCRYPT_VERSION_STRING << "\n";
+        std::cout << "PKCrypt " << PKCRYPT_VERSION_STRING << "\n"
+                  << "quantum-safe .pqc (ML-KEM-768): "
+                  << (mlkem_available() ? "yes" : "no (needs OpenSSL 3.5 or later)") << "\n";
         return RC_OK;
     }
     if (cmd == "help" || cmd == "--help" || cmd == "-h") { usage(argv[0]); return RC_OK; }
