@@ -5,6 +5,11 @@
 Encrypt a file so that **only the holder of a specific Ed25519 or RSA SSH private key** can
 decrypt it — using the same public / private key model as SSH.
 
+Files are **quantum-safe by default**: they are protected by X25519 *and* the NIST
+post-quantum standard ML-KEM-768 (FIPS 203), so copies recorded today stay sealed
+even against a future quantum computer. Quantum-safe files end in **`.pqc`**
+("Post-Quantum Crypt"); the older, non-quantum-safe format is `.pkcrypt`.
+
 [![CI](https://github.com/wrenegade1/PKCrypt/actions/workflows/ci.yml/badge.svg)](https://github.com/wrenegade1/PKCrypt/actions/workflows/ci.yml)
 
 ```
@@ -17,9 +22,16 @@ decrypt it — using the same public / private key model as SSH.
       file.txt.pqc ───────────── send ─────────────┘
 ```
 
-> You give someone your **public** key (`id_ed25519.pqpub`). They encrypt a file with it.
-> You decrypt it on your machine with your **private** key (`id_ed25519`). Nobody else
-> can — not even the person who encrypted it, and not a future quantum computer.
+> You make your quantum-safe **public** key once, from your private key
+> (`pkcrypt pq-pubkey ~/.ssh/id_ed25519` → `id_ed25519.pqpub`), and give it to
+> anyone who sends you files. They encrypt a file with it. Only your **private** key
+> (`id_ed25519`) can decrypt the result: not other people, not the sender (who keeps
+> only their original), and, as far as is known today, not a future quantum computer.
+>
+> A plain `id_ed25519.pub` is no longer enough on its own: PKCrypt refuses to
+> encrypt to it unless the sender adds `--classic`, which makes a file that is not
+> quantum-safe. If the sender saves your `.pqpub` next to your `.pub`, encrypting
+> to the `.pub` uses it automatically.
 
 ```
                  ░░░░░░░░░▒▒▒
@@ -89,30 +101,34 @@ decrypt it — using the same public / private key model as SSH.
 
 ## Highlights
 
-- **Two interchangeable implementations** — a Python package and a compiled C++
-  binary — that produce the **same file format** and can decrypt each other's output.
+- **Quantum-safe by default.** Files are protected by a hybrid of X25519 and
+  ML-KEM-768 (NIST FIPS 203), so, as far as is known, a quantum computer cannot
+  open copies recorded today ("harvest now, decrypt later"). The recipient makes a
+  `.pqpub` key once with `pkcrypt pq-pubkey`; they still decrypt with their
+  ordinary SSH private key.
+  Encrypting to a key that is not quantum-safe is refused unless you pass `--classic`.
+- **Three interchangeable implementations** — a Python package, a compiled C++
+  binary and the CryptFile Mac app — that produce the **same file format** and can
+  decrypt each other's output.
 - **Reuses your existing SSH keys.** Supports Ed25519 and RSA (2048 bits or more),
   including passphrase-protected private keys.
 - **Whole folders, compressed.** Encrypt a folder and it is packed into a standard
-  ZIP archive (with in-house DEFLATE compression) inside one `.pkcrypt` file, and
+  ZIP archive (with in-house DEFLATE compression) inside one `.pqc` file, and
   recreated as a folder on decryption. File names are encrypted too.
 - **Sender never holds a secret.** Encryption needs only the recipient's public key,
   so you can encrypt from anywhere and never receive private material.
-- **Fresh encryption keys per file.** Ed25519 uses ephemeral X25519 key exchange;
-  RSA wraps a fresh random session key with RSA-OAEP. Compromise of the
+- **Fresh encryption keys per file.** Quantum-safe files use a fresh ephemeral
+  X25519 key exchange plus a fresh ML-KEM-768 encapsulation; classic Ed25519 files
+  use the X25519 exchange alone; RSA wraps a fresh random session key with RSA-OAEP. Compromise of the
   recipient's private key can expose previously encrypted files.
 - **Any size, flat memory.** Both implementations stream: files and folders are
   read, compressed, encrypted and written a chunk at a time, so a multi-gigabyte
   input uses a few MiB of memory.
-- **Optional post-quantum protection.** Share a `.pqpub` key (made once with
-  `pkcrypt pq-pubkey`) and files are protected by X25519 **and** ML-KEM-768
-  (NIST FIPS 203), so a future quantum computer cannot open copies recorded today.
-  Decryption still uses your ordinary SSH private key.
 - **Authenticated encryption.** Tampered files and wrong keys are detected and
   rejected — never partially decrypted.
 - **No crypto invented here.** Built entirely on libsodium and `cryptography`, the
   implementations of X25519, HKDF-SHA256, RSA-OAEP, and authenticated encryption
-  (C++ RSA uses OpenSSL libcrypto).
+  (C++ RSA and ML-KEM use OpenSSL libcrypto; the Mac app uses Apple CryptoKit).
 
 ---
 
@@ -130,6 +146,14 @@ Traditional approaches to sending someone a secret file have real weaknesses:
 PKCrypt flips this: **anyone who knows only your public key can send you an encrypted
 file that only you can open.** There is no secret to share. This is exactly the trust
 model behind SSH, Signal, and PGP — minus the key-management overhead.
+
+**Why quantum-safe now?** SSH keys (Ed25519, RSA) rest on math that a large
+quantum computer running Shor's algorithm can break. None exists yet, but an
+encrypted file can be copied today and kept until one does: "harvest now, decrypt
+later". A file that must stay secret for years therefore needs protection now.
+PKCrypt adds ML-KEM-768, the key-encapsulation mechanism NIST standardised in 2024
+(FIPS 203), alongside X25519, the same hybrid approach used by modern TLS
+(`X25519MLKEM768`). Both must be broken to read a `.pqc` file.
 
 ---
 
@@ -218,8 +242,9 @@ Requires **Python 3.9+**.
 # System dependency: libsodium (for the OpenSSH Ed25519->X25519 key conversion)
 brew install libsodium
 
-# Python dependency: cryptography (X25519, HKDF, AES-GCM)
-pip install cryptography bcrypt
+# Python dependency: cryptography (X25519, HKDF, AES-GCM, and ML-KEM-768 for
+# quantum-safe .pqc files: use a current release, 49.0 is tested)
+pip install -U cryptography bcrypt
 
 # Install the package (creates the `pkcrypt` command)
 cd PKCrypt
@@ -236,12 +261,17 @@ Requires a **C++17** compiler and **libsodium**. RSA additionally requires
 CMake uses `find_package(OpenSSL)`. Without OpenSSL, Ed25519 still works and
 RSA operations report that the build lacks OpenSSL.
 
+Quantum-safe `.pqc` files need **OpenSSL 3.5 or later**, the first release with
+ML-KEM (Homebrew's `openssl@3` is 3.5). With an older OpenSSL the binary still
+builds and handles `--classic` files, and says clearly why `.pqc` is unavailable.
+
 ```bash
 brew install libsodium openssl@3 pkg-config
 
 cd PKCrypt
 make          # builds ./pkcrypt
 make test     # builds + runs the cross-language interop suite
+./pkcrypt version   # last line: "quantum-safe .pqc (ML-KEM-768): yes"
 ```
 
 The resulting single binary `./pkcrypt` has no Python dependency at runtime.
@@ -396,8 +426,8 @@ By default decryption is all-or-nothing: any damage, even one flipped bit, and
 nothing is written. If you would rather keep what survived:
 
 ```bash
-pkcrypt decrypt --salvage ~/.ssh/id_ed25519 photos.pkcrypt
-# Salvaged photos.pkcrypt -> photos.partial/
+pkcrypt decrypt --salvage ~/.ssh/id_ed25519 photos.pqc
+# Salvaged photos.pqc -> photos.partial/
 #   recovered: 3 files, 1 folders, 900031 bytes
 # warning: the encrypted file is damaged: decryption failed: ...
 # lost: everything after that point (data/photo.jpg: corrupt compressed data: ...)
@@ -421,10 +451,11 @@ pkcrypt decrypt --salvage ~/.ssh/id_ed25519 photos.pkcrypt
 
 ### Output paths
 
-- **Encrypt** defaults to `<input>.pkcrypt` (`photos/` → `photos.pkcrypt`). Encrypting
-  `.` or `..` requires an explicit output path.
+- **Encrypt** defaults to `<input>.pqc` for a quantum-safe file (`photos/` →
+  `photos.pqc`), or `<input>.pkcrypt` with `--classic`. Encrypting `.` or `..`
+  requires an explicit output path.
 - **Decrypt** defaults to:
-  - stripping a trailing `.pkcrypt`, or
+  - stripping a trailing `.pqc` or `.pkcrypt`, or
   - appending `.decrypted` if the original name already exists.
 - PKCrypt **never overwrites** an existing file or folder. If the default output path
   is taken, it appends a numeric suffix (`file.1`, `file.2`, …); an explicit output
@@ -434,6 +465,8 @@ pkcrypt decrypt --salvage ~/.ssh/id_ed25519 photos.pkcrypt
 
 - The recipient must use an OpenSSH **Ed25519** or **RSA** key. RSA keys must
   be at least **2048 bits**; RSA-4096 is supported. ECDSA and Ed448 are unsupported.
+- **Quantum-safe (`.pqc`) files need an Ed25519 key** and its `.pqpub`. RSA keys
+  can only make classic `.pkcrypt` files (`--classic`).
 - C++ RSA operations require **OpenSSL 3**; the bundled AES fallback supports
   Ed25519 key unlocking but does not provide RSA encryption/decryption.
 - **Python** supports passphrase-protected private keys via `decrypt --passphrase`.
@@ -479,6 +512,9 @@ its header, so a renamed file still decrypts.
 
 PKCrypt uses **hybrid public-key encryption** — a standard, battle-tested scheme
 (a blend of the constructions used by age, minisign, and OpenSSH itself).
+The sections below build up in order: RSA and classic Ed25519 first, then the
+[post-quantum hybrid](#post-quantum-hybrid-x25519--ml-kem-768) used by default,
+which adds ML-KEM-768 on top of the same X25519 exchange.
 
 ### RSA recipient keys
 
@@ -580,8 +616,16 @@ pkcrypt-hybrid-v1 <base64(ed25519_public (32 B) || mlkem768_public (1184 B))> [c
 
 ## File format specification
 
-The `.pkcrypt` file is a single self-contained container. The recipient needs nothing
-but their private key (and its passphrase, if protected) to open it.
+A `.pqc` or `.pkcrypt` file is a single self-contained container. The recipient needs nothing
+but their private key (and its passphrase, if protected) to open it. The format
+version is in the header, so the extension is only a label: a renamed file still
+decrypts.
+
+| Version | Magic | Used for | Extension | Quantum-safe |
+|---------|-------|----------|-----------|--------------|
+| 4 | `PKCRYPT\x04` | Ed25519 + ML-KEM-768 hybrid (default) | `.pqc` | Yes |
+| 3 | `PKCRYPT\x03` | RSA (`--classic`) | `.pkcrypt` | No |
+| 2 | `PKCRYPT\x02` | Ed25519 (`--classic`) | `.pkcrypt` | No |
 
 Ed25519 uses format version 2 (`PKCRYPT\x02`), detailed below. RSA uses
 format version 3 (`PKCRYPT\x03`) with this header, in order:
@@ -675,8 +719,11 @@ This section states honestly what PKCrypt does and does not guarantee.
 
 ### What PKCrypt protects against
 
-- **Eavesdropping on file transfer.** A `.pkcrypt` file is indecipherable without the
+- **Eavesdropping on file transfer.** An encrypted file is indecipherable without the
   private key, so it is safe to send over email, chat, USB, or cloud storage.
+- **"Harvest now, decrypt later" by a future quantum computer** (`.pqc` files).
+  The file key depends on both X25519 and ML-KEM-768, so breaking X25519 with
+  Shor's algorithm is not enough; an attacker would also have to break ML-KEM.
 - **The wrong person decrypting.** Only the recipient's private key can recover the
   shared secret. A different private key produces a different key and fails the GCM
   authenticity check.
@@ -694,21 +741,26 @@ This section states honestly what PKCrypt does and does not guarantee.
 - **The recipient's machine being compromised while decrypting.** PKCrypt decrypts
   into plaintext in memory and writes it to disk; a keylogger, active malware, or
   memory dump on the recipient's machine could capture it.
-- **A future quantum computer, unless you use a `.pqpub` key ("harvest now,
-  decrypt later").** Plain Ed25519 and RSA files protect the per-file key with
-  public-key math that Shor's algorithm breaks: X25519 elliptic-curve
-  Diffie-Hellman for Ed25519, RSA-OAEP for RSA. Anyone who keeps a copy of such a
-  file could recover its key once a large enough quantum computer exists, so
-  `pkcrypt encrypt` prints a warning on stderr whenever you use one. Files
-  encrypted to a [post-quantum hybrid key](#post-quantum-protection-pq-pubkey) add
-  ML-KEM-768 and are not affected. The bulk cipher (AES-256-GCM /
-  XChaCha20-Poly1305) and HKDF-SHA256 are not the weak point in either case.
+- **A future quantum computer, for `--classic` (`.pkcrypt`) files.** Classic
+  Ed25519 and RSA files protect the per-file key with public-key math that Shor's
+  algorithm breaks: X25519 elliptic-curve Diffie-Hellman for Ed25519, RSA-OAEP for
+  RSA. Anyone who keeps a copy of such a file could recover its key once a large
+  enough quantum computer exists. That is why `pkcrypt encrypt` refuses such keys
+  unless you pass `--classic`, and then prints a warning on stderr. Files
+  encrypted to a [post-quantum hybrid key](#post-quantum-protection-pq-pubkey)
+  (`.pqc`) are not affected. The bulk cipher (AES-256-GCM / XChaCha20-Poly1305)
+  and HKDF-SHA256 are not the weak point in either case.
+- **A substituted `.pqpub`.** As with any public key, the sender must get the
+  recipient's real `.pqpub`. Getting it from the same trusted source as their
+  `.pub` is enough: PKCrypt checks that a `.pqpub` found next to a `.pub` belongs
+  to the same Ed25519 key. ML-KEM is also much newer than X25519; the hybrid
+  design means a flaw in either one alone does not expose the file.
 - **Forward secrecy against the *recipient*.** The recipient can decrypt at any time
   (past, present, future) as long as they hold the private key — by design.
 - **Denial of service.** Anyone with the public key can encrypt files *for* the
   recipient; nothing prevents spam or huge files.
 - **Compression reveals a little about content.** A folder's archive is compressed
-  before encryption, so the `.pkcrypt` size reflects how compressible the contents
+  before encryption, so the encrypted file's size reflects how compressible the contents
   are (as with any compress-then-encrypt tool). This matters only if an attacker can
   get their own data compressed alongside your secrets and observe sizes; it does
   not apply to files encrypted on their own, which are not compressed.
@@ -722,6 +774,8 @@ This section states honestly what PKCrypt does and does not guarantee.
 
 - All primitives come from libsodium and OpenSSL's `cryptography` bindings — the
   reference libraries. PKCrypt invokes them; it does not implement any crypto itself.
+  ML-KEM-768 comes from `cryptography` in Python, OpenSSL 3.5+ in C++, and Apple
+  CryptoKit in the Mac app; all three give identical keys from the same seed.
 - A fresh ephemeral key and a fresh random nonce are generated for **every** file,
   so the same plaintext encrypted twice yields entirely different ciphertexts.
 - Sensitive intermediates (shared secrets, derived keys) are wiped from memory as
@@ -741,7 +795,10 @@ The Python and C++ implementations are drop-in replacements for each other:
 | **C++ → Python** | ✅ | ✅ | cross-language |
 
 This includes folders: an archive packed by either implementation is extracted
-identically by the other.
+identically by the other. It also includes quantum-safe files: a `.pqpub` made by
+Python, C++ or the CryptFile Mac app is byte-for-byte identical, and a `.pqc` file
+made by any of them decrypts with the others. The tests check this against fixed
+known-answer values, so the three cannot drift apart silently.
 
 Interoperability is enforced automatically by `make test`, which encrypts with one
 tool and decrypts with the other. And because the Ed25519→X25519 conversion matches
@@ -779,7 +836,11 @@ make test
 python3 -m pytest tests/test_roundtrip.py -v   # container format, truncation, CLI
 python3 -m pytest tests/test_deflate.py -v     # C++ DEFLATE vs zlib, fuzzing
 python3 -m pytest tests/test_archive.py -v     # folders, both CLIs, hostile archives
+python3 -m pytest tests/test_hybrid.py -v      # quantum-safe .pqc/.pqpub, both CLIs
 python3 tests/test_cpp_interop.py              # cross-language file interop
+
+# Mac app engine (Swift, macOS 26+ for the quantum-safe tests)
+(cd PKCryptEngine && swift test)
 
 # Opt-in, slower: 1 GiB of repeating patterns through every C++/Python
 # combination, as a file and as a folder, with memory ceilings and a
@@ -814,8 +875,29 @@ that file on its own (single files have no size limit).
 The key argument is the **path to the key file** (`~/.ssh/id_ed25519.pub`), not the
 key's text. Pasting the key splits it into several arguments.
 
+### `error: ... is not quantum-safe on its own, and there is no ... .pqpub next to it`
+You tried to encrypt to a plain `.pub` key. Ask the recipient to run
+`pkcrypt pq-pubkey ~/.ssh/id_ed25519` (add `--passphrase` if the key has one) and
+send you the `.pqpub` file. Encrypt to that file, or save it next to their `.pub`
+with the same name, so `bob.pub` gets `bob.pqpub`. To encrypt without quantum
+protection anyway, add `--classic`. RSA keys are always refused this way, because
+they cannot be made quantum-safe.
+
+### `error: ... .pqpub does not belong to the same key as ... .pub`
+The `.pqpub` next to the `.pub` was made from a different key, often an old one
+the recipient replaced. Ask them for a fresh `.pqpub`.
+
+### `this build lacks ML-KEM (needs OpenSSL 3.5 or later)` / `needs a 'cryptography' with ML-KEM support`
+Your install is too old for quantum-safe files. For C++, rebuild against OpenSSL
+3.5+ (`brew upgrade openssl@3`, then `make clean && make`). For Python, run
+`pip install -U cryptography`. `pkcrypt version` reports whether `.pqc` works.
+
+### `error: unsupported private key type 'ssh-rsa' (expected ssh-ed25519)` on a `.pqc` file
+Quantum-safe files are always made for an Ed25519 key. Decrypt with the matching
+Ed25519 private key.
+
 ### `error: decryption failed: file is not for this private key, or it was tampered with or truncated`
-You are using the **wrong private key**, or the `.pkcrypt` file was **modified** or
+You are using the **wrong private key**, or the `.pqc`/`.pkcrypt` file was **modified** or
 **cut short** since creation (e.g. an interrupted transfer), or it was corrupted in transit.
 No output file is written in this case. Verify you have the correct
 key and an intact file.
@@ -844,8 +926,11 @@ Both implementations accept one via `decrypt --passphrase`, which prompts for th
 passphrase at a terminal (it is never echoed or stored):
 
 ```bash
-pkcrypt decrypt --passphrase ~/.ssh/id_ed25519 secret.pkcrypt
-python3 -m pkcrypt_lib decrypt --passphrase ~/.ssh/id_ed25519 secret.pkcrypt
+pkcrypt decrypt --passphrase ~/.ssh/id_ed25519 secret.pqc
+python3 -m pkcrypt_lib decrypt --passphrase ~/.ssh/id_ed25519 secret.pqc
+
+# The same option works when making your quantum-safe public key
+pkcrypt pq-pubkey --passphrase ~/.ssh/id_ed25519
 ```
 
 The C++ binary unlocks the key with an in-house `bcrypt_pbkdf` and AES-CTR
@@ -873,17 +958,17 @@ keys and the file contents).
 ```
 PKCrypt/
 ├── pkcrypt_lib/            # Python implementation
-│   ├── core.py             #   Ed25519->X25519 + hybrid encrypt/decrypt (crypto)
-│   ├── keys.py             #   OpenSSH key-file parsing
+│   ├── core.py             #   X25519, RSA and X25519+ML-KEM-768 encrypt/decrypt
+│   ├── keys.py             #   OpenSSH key and .pqpub parsing
 │   ├── files.py            #   file I/O + output-path handling
 │   ├── archive.py          #   folder <-> ZIP (stdlib zipfile/zlib), safe extraction
 │   ├── cli.py              #   command-line interface
 │   ├── __init__.py
 │   └── __main__.py         #   enables `python3 -m pkcrypt_lib`
 ├── src/                    # C++ implementation
-│   ├── pkcrypt.cpp         #   CLI (encrypt / decrypt)
+│   ├── pkcrypt.cpp         #   CLI (encrypt / decrypt / pq-pubkey)
 │   ├── ssh_key.cpp         #   OpenSSH key parsing
-│   ├── crypto.cpp          #   X25519 + HKDF-SHA256 + AES-256-GCM
+│   ├── crypto.cpp          #   X25519, RSA-OAEP, ML-KEM-768, HKDF, AEAD
 │   ├── fileio.cpp          #   file I/O
 │   ├── base64.cpp          #   own base64 decoder/encoder (RFC 4648)
 │   ├── crc32.cpp           #   own CRC-32
@@ -900,8 +985,12 @@ PKCrypt/
 │   ├── test_roundtrip.py   #   container format + CLI (pytest)
 │   ├── test_deflate.py     #   C++ DEFLATE/CRC-32 vs zlib, differential fuzzing
 │   ├── test_archive.py     #   folders across both CLIs, hostile archives
+│   ├── test_hybrid.py      #   quantum-safe .pqc/.pqpub, strict default, interop
+│   ├── test_rsa.py  test_passphrase.py  test_integrity.py  test_large.py  ...
 │   ├── deflate_harness.cpp #   test-only binary exposing the C++ codecs (sanitized)
 │   └── test_cpp_interop.py #   cross-language interop (make test)
+├── PKCryptEngine/          # Swift package: the same format for the Mac app
+├── CryptFile/              # CryptFile Mac app (SwiftUI; xcodegen project.yml)
 ├── Makefile                # builds ./pkcrypt; `make test`
 ├── pyproject.toml          # Python packaging (console script: pkcrypt)
 ├── .gitignore
@@ -954,9 +1043,10 @@ The implementation relies on (but does not bundle) these third-party libraries:
 | Component | License | Purpose |
 |-----------|---------|---------|
 | [libsodium](https://doc.libsodium.org/) | ISC | Ed25519→X25519 conversion, X25519, HKDF, AES-GCM primitives. |
-| [cryptography](https://cryptography.io/) | Apache-2.0 / BSD | OpenSSH key parsing and Python crypto primitives. |
+| [cryptography](https://cryptography.io/) | Apache-2.0 / BSD | OpenSSH key parsing and Python crypto primitives, including ML-KEM-768. |
 | [bcrypt](https://github.com/pyca/bcrypt) | Apache-2.0 | Unlocking passphrase-protected OpenSSH keys (Python). |
-| [OpenSSL 3](https://www.openssl.org/) (libcrypto) | Apache-2.0 | RSA-OAEP in the C++ binary (optional; Ed25519 works without it). |
+| [OpenSSL 3](https://www.openssl.org/) (libcrypto) | Apache-2.0 | RSA-OAEP, and ML-KEM-768 from 3.5, in the C++ binary (optional; classic Ed25519 works without it). |
+| Apple CryptoKit | Apple SDK | X25519, AEAD and ML-KEM-768 in the CryptFile Mac app (ML-KEM needs macOS 26). |
 
 PKCrypt is an independent project and is not affiliated with or endorsed by OpenSSH,
 libsodium, or the Python `cryptography` project.
