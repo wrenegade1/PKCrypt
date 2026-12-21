@@ -20,6 +20,12 @@ All notable changes to PKCrypt are documented here. This project follows
   it belongs to the same key. `--classic` still encrypts to a plain key, with a
   warning that the file is not quantum-safe. **Breaking:** scripts that encrypt
   to a plain `.pub` need `--classic` or a `.pqpub`.
+- **CryptFile Mac app and Swift engine support `.pqc`** (macOS 26+, CryptoKit
+  ML-KEM-768): encrypt to a `.pqpub` key, decrypt `.pqc` with the usual Ed25519
+  key, and make your own `.pqpub` (Decrypt tab → Create Quantum-Safe Public
+  Key…). Plain keys are refused unless "Encrypt without quantum protection" is
+  ticked. Verified byte-identical with the C++ binary (`.pqpub` and containers
+  both ways) and against the shared known-answer vectors.
 - **`.pqc` extension** ("Post Quantum Crypt") for quantum-safe files;
   `--classic` files keep `.pkcrypt`. Decrypt strips either and reads the type
   from the header, not the name.

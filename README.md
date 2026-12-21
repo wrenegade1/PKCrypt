@@ -465,7 +465,13 @@ its header, so a renamed file still decrypts.
 - It needs ML-KEM support: Python's `cryptography` with the `mlkem` module (49.0
   is tested), and for the C++ binary **OpenSSL 3.5 or later**. Older builds still
   handle `--classic` and say clearly why quantum-safe mode is unavailable.
-- The Swift engine and the CryptFile Mac app do not read `.pqc` files yet.
+- The **CryptFile Mac app** makes and opens `.pqc` files too (macOS 26 or later,
+  using Apple CryptoKit's ML-KEM-768). Choose a `.pqpub` as the recipient key; a
+  plain key is refused unless you tick "Encrypt without quantum protection".
+  Recipients can make their `.pqpub` in the app: **Decrypt** tab → choose your
+  private key → **Create Quantum-Safe Public Key…**. Being sandboxed, the app
+  cannot look for a `.pqpub` beside a `.pub` the way the command line does: pick
+  the `.pqpub` itself.
 
 ---
 

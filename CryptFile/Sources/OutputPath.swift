@@ -9,12 +9,13 @@ import PKCryptEngine
 /// surfaced as `EngineError.destinationExists` (D-16) — the app never auto-numbers
 /// or overwrites.
 enum OutputPath {
-    /// Default encrypted output: `<input>.pkcrypt` (mirrors the engine helper).
-    static func destination(encrypting input: URL) -> URL {
-        SafeOutputPublisher.encryptedOutputPath(for: input)
+    /// Default encrypted output: `<input>.pqc` for a quantum-safe file, else
+    /// `<input>.pkcrypt` (mirrors the engine helper).
+    static func destination(encrypting input: URL, quantumSafe: Bool = false) -> URL {
+        SafeOutputPublisher.encryptedOutputPath(for: input, quantumSafe: quantumSafe)
     }
 
-    /// Default decrypted output: strips a trailing `.pkcrypt`, else appends
+    /// Default decrypted output: strips a trailing `.pqc` / `.pkcrypt`, else appends
     /// `.decrypted` (no auto-numbering — a real collision stays `destinationExists`).
     static func destination(decrypting input: URL) -> URL {
         SafeOutputPublisher.decryptedOutputPath(for: input)

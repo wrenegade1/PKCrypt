@@ -68,18 +68,20 @@ public final class SafeOutputPublisher {
 // MARK: - Output filename derivation (D-09, WITHOUT D-10 auto-numbering)
 
 extension SafeOutputPublisher {
-    /// D-09: the default encrypted output path is `<input>.pkcrypt`.
+    /// D-09: the default encrypted output path is `<input>.pqc` for a
+    /// quantum-safe file, else `<input>.pkcrypt`.
     /// Mirrors `files.py` `encrypted_output_path` (strip any trailing `/`,
     /// then append `.pkcrypt`). No collision handling here: if that name is
     /// taken at publication time, `renamex_np(RENAME_EXCL)` returns EEXIST and
     /// the caller receives `EngineError.destinationExists` (D-10) — never a
     /// silent `.1`/`.2` fallback.
-    public static func encryptedOutputPath(for input: URL) -> URL {
+    public static func encryptedOutputPath(for input: URL, quantumSafe: Bool = false) -> URL {
         let path = input.path.hasSuffix("/") ? String(input.path.dropLast()) : input.path
-        return URL(fileURLWithPath: path + ".pkcrypt")
+        let ext = quantumSafe ? ContainerCodec.quantumSafeExtension : ContainerCodec.classicExtension
+        return URL(fileURLWithPath: path + "." + ext)
     }
 
-    /// D-09: the default decrypted output path strips a trailing `.pkcrypt`
+    /// D-09: the default decrypted output path strips a trailing `.pqc` / `.pkcrypt`
     /// else appends `.decrypted` — the CLI's *candidate-name* rule. Critically,
     /// it does NOT reproduce `files.py` `unused_path()`'s numeric-suffix retry
     /// (D-10): the plain stem is returned even if it already exists, and a real
@@ -87,10 +89,14 @@ extension SafeOutputPublisher {
     /// so the app can prompt the user for a new name.
     public static func decryptedOutputPath(for input: URL) -> URL {
         let path = input.path
-        if (path as NSString).lastPathComponent.hasSuffix(".pkcrypt") {
-            let stripped = String(path.dropLast(".pkcrypt".count))
-            if !(stripped as NSString).lastPathComponent.isEmpty {
-                return URL(fileURLWithPath: stripped)
+        for ext in [ContainerCodec.quantumSafeExtension, ContainerCodec.classicExtension] {
+            let suffix = "." + ext
+            if (path as NSString).lastPathComponent.hasSuffix(suffix) {
+                let stripped = String(path.dropLast(suffix.count))
+                if !(stripped as NSString).lastPathComponent.isEmpty {
+                    return URL(fileURLWithPath: stripped)
+                }
+                break
             }
         }
         return URL(fileURLWithPath: path + ".decrypted")

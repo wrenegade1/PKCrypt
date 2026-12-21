@@ -31,12 +31,22 @@ final class WorkflowViewModel: ObservableObject {
     @Published var privateKey: CryptPrivateKey?
     @Published var keySummary: String?          // D-08 / D-11 identity summary
 
+    // Quantum-safe by default: a plain Ed25519 / RSA recipient key is refused
+    // unless the user explicitly opts in to a classic (.pkcrypt) file.
+    @Published var allowClassic = false {
+        didSet { if oldValue != allowClassic { refreshEncryptDestination(); resetFeedback() } }
+    }
+    // The selected private key's file name and comment, for making a .pqpub.
+    @Published private(set) var privateKeyFileName: String?
+    @Published private(set) var privateKeyComment: String?
+
     // Run / feedback state
     @Published var isRunning = false
     @Published private(set) var isCustomDestination = false   // D-15 override vs D-14 live default
     @Published private(set) var fraction: Double = 0
     @Published private(set) var progressText: String?
     @Published private(set) var outputPath: String?   // success path (D-19)
+    @Published private(set) var outputTitle: String?  // overrides "Encrypted"/"Decrypted"
     @Published private(set) var errorTitle: String?
     @Published private(set) var errorDetail: String?
     @Published private(set) var didCancel = false
@@ -48,9 +58,38 @@ final class WorkflowViewModel: ObservableObject {
     var canRun: Bool {
         guard !isRunning, inputURL != nil, destination != nil else { return false }
         switch mode {
-        case .encrypt: return recipient != nil
+        case .encrypt: return recipient != nil && encryptBlockedReason == nil
         case .decrypt: return privateKey != nil
         }
+    }
+
+    /// Why Run is disabled for the selected recipient, or nil if it may run.
+    var encryptBlockedReason: String? {
+        guard let recipient else { return nil }
+        if recipient.isQuantumSafe {
+            return PKCryptEngine.supportsQuantumSafe ? nil
+                : "Quantum-safe (.pqc) files need macOS 26 or later."
+        }
+        return allowClassic ? nil : "This key is not quantum-safe."
+    }
+
+    /// Will the next encryption be quantum-safe (.pqc)? True until a plain key
+    /// is chosen, since quantum-safe is the default.
+    var encryptsQuantumSafe: Bool { recipient?.isQuantumSafe ?? true }
+
+    /// D-14: keep the default destination's extension in step with the key:
+    /// `.pqc` for a quantum-safe file, `.pkcrypt` for a classic one.
+    func refreshEncryptDestination() {
+        guard mode == .encrypt, let input = inputURL, !isCustomDestination else { return }
+        setDestination(OutputPath.destination(encrypting: input, quantumSafe: encryptsQuantumSafe))
+    }
+
+    /// The `.pqpub` text for the selected Ed25519 private key.
+    func quantumSafePublicKeyText() -> EngineResult<String> {
+        guard case .ed25519(let key) = privateKey else {
+            return .failure(.keyError("choose an Ed25519 private key first; RSA keys cannot be made quantum-safe"))
+        }
+        return PKCryptEngine.quantumSafePublicKey(for: key, comment: privateKeyComment)
     }
 
     // MARK: - Selection setters
@@ -100,6 +139,8 @@ final class WorkflowViewModel: ObservableObject {
     func selectRecipient(_ key: CryptRecipient, summary: String?) {
         recipient = key
         keySummary = summary
+        allowClassic = false            // the opt-out is per key, never carried over
+        refreshEncryptDestination()
         resetFeedback()
     }
 
@@ -112,6 +153,8 @@ final class WorkflowViewModel: ObservableObject {
     func selectKeyFailure() {
         privateKey = nil
         keySummary = nil
+        privateKeyFileName = nil
+        privateKeyComment = nil
         resetFeedback()
     }
 
@@ -124,10 +167,20 @@ final class WorkflowViewModel: ObservableObject {
         errorDetail = msg.detail
     }
 
-    func selectPrivateKey(_ key: CryptPrivateKey, summary: String?) {
+    func selectPrivateKey(_ key: CryptPrivateKey, summary: String?,
+                          fileName: String? = nil, comment: String? = nil) {
         privateKey = key
         keySummary = summary
+        privateKeyFileName = fileName
+        privateKeyComment = comment
         resetFeedback()
+    }
+
+    /// Show a success line (e.g. "Saved your quantum-safe key") in the result area.
+    func reportSaved(_ path: String) {
+        resetFeedback()
+        outputPath = path
+        outputTitle = "Saved your quantum-safe public key"
     }
 
     // MARK: - Run / cancel (D-18 / D-21)
@@ -253,6 +306,7 @@ final class WorkflowViewModel: ObservableObject {
         fraction = 0
         progressText = nil
         outputPath = nil
+        outputTitle = nil
         errorTitle = nil
         errorDetail = nil
         didCancel = false

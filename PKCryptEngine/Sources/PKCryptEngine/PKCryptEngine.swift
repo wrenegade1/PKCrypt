@@ -19,6 +19,14 @@ import CryptoKit
 public enum CryptRecipient: Sendable {
     case ed25519(PublicKeyMaterial)
     case rsa(RSAPublicKeyMaterial)
+    /// Quantum-safe `.pqpub` key: X25519 + ML-KEM-768 -> a v4 `.pqc` container.
+    case hybrid(HybridPublicKeyMaterial)
+
+    /// True for the quantum-safe recipient (the only one a `.pqc` file is made for).
+    public var isQuantumSafe: Bool {
+        if case .hybrid = self { return true }
+        return false
+    }
 }
 
 /// Normalized private key-type union for the single union-based `decrypt`.
@@ -28,6 +36,24 @@ public enum CryptPrivateKey: Sendable {
 }
 
 public enum PKCryptEngine {
+
+    // MARK: - Quantum-safe support
+
+    /// True when this Mac can make and open quantum-safe `.pqc` files (macOS 26+).
+    public static var supportsQuantumSafe: Bool { KeyMaterial.quantumSafeAvailable }
+
+    /// The `.pqpub` text for an Ed25519 private key (what `pkcrypt pq-pubkey`
+    /// writes): the recipient shares it so senders can make `.pqc` files.
+    public static func quantumSafePublicKey(for key: PrivateKeyMaterial,
+                                            comment: String?) -> EngineResult<String> {
+        do {
+            return .success(try KeyMaterial.hybridPublicKeyLine(for: key, comment: comment))
+        } catch let e as EngineError {
+            return .failure(e)
+        } catch {
+            return .failure(.ioError(String(describing: error)))
+        }
+    }
 
     // MARK: - Encrypt
 
@@ -60,6 +86,9 @@ public enum PKCryptEngine {
             case .rsa(let mat):
                 url = try encryptRSA(fileURL: fileURL, recipient: mat,
                                      destinationURL: destinationURL, progress: progress)
+            case .hybrid(let mat):
+                url = try encryptHybrid(fileURL: fileURL, recipient: mat,
+                                        destinationURL: destinationURL, progress: progress)
             }
             return .success(url)
         } catch is CancellationError {
@@ -198,6 +227,13 @@ public enum PKCryptEngine {
                 }
                 url = try decryptRSA(containerURL: containerURL, privateKey: mat,
                                      destinationURL: destinationURL, progress: progress)
+            } else if magic == ContainerCodec.magicHybrid {
+                // A .pqc file opens with the same Ed25519 private key.
+                guard case .ed25519(let mat) = privateKey else {
+                    throw EngineError.unsupportedFormat("container key algorithm does not match the selected key")
+                }
+                url = try decryptHybrid(containerURL: containerURL, privateKey: mat,
+                                        destinationURL: destinationURL, progress: progress)
             } else {
                 throw EngineError.unsupportedFormat("not a PKCrypt file (bad header)")
             }
@@ -337,6 +373,141 @@ public enum PKCryptEngine {
             return destinationURL
         } catch {
             publisher.abort()                              // remove temp, publish nothing
+            throw error
+        }
+    }
+
+    // MARK: - Quantum-safe hybrid (v4, `.pqc`)
+
+    /// Hybrid encrypt: ephemeral X25519 ECDH + ML-KEM-768 encapsulation, both
+    /// shared secrets fed into HKDF, then the usual AES-GCM chunked stream.
+    private static func encryptHybrid(fileURL: URL, recipient: HybridPublicKeyMaterial,
+                                      destinationURL: URL,
+                                      progress: ProgressHandler?) throws -> URL {
+        guard #available(macOS 26, *) else { throw KeyMaterial.quantumSafeUnavailable }
+        let recipientXPub = try KeyMaterial.x25519Public(fromEd25519: recipient.ed25519Public)
+        let ephPriv = Curve25519.KeyAgreement.PrivateKey()
+        let ephPub = ephPriv.publicKey.rawRepresentation
+        let ssX = try ephPriv.sharedSecretFromKeyAgreement(
+            with: try Curve25519.KeyAgreement.PublicKey(rawRepresentation: recipientXPub)
+        ).withUnsafeBytes { Data($0) }
+
+        let ek: MLKEM768.PublicKey
+        do { ek = try MLKEM768.PublicKey(rawRepresentation: recipient.mlkemPublic) } catch {
+            throw EngineError.keyError("malformed ML-KEM-768 public key")
+        }
+        let kem = try ek.encapsulate()
+        let key = KeyMaterial.deriveHybridKey(
+            x25519Shared: ssX, mlkemShared: kem.sharedSecret.withUnsafeBytes { Data($0) },
+            ephemeralPublicKey: ephPub, recipientXPublic: recipientXPub,
+            kemCiphertext: kem.encapsulated, mlkemPublic: recipient.mlkemPublic)
+
+        let baseNonce = randomBytes(ContainerCodec.nonceAES)
+        let chunkLen = UInt32(ContainerCodec.defaultChunkLen)
+        let header = try HybridHeader(cipher: ContainerCodec.cipherAES,
+                                      payloadType: ContainerCodec.payloadFile,
+                                      ephemeralPublicKey: ephPub, kemCiphertext: kem.encapsulated,
+                                      baseNonce: baseNonce, chunkLen: chunkLen).bytes
+        return try sealFile(fileURL, header: header, key: key, baseNonce: baseNonce,
+                            chunkLen: chunkLen, destinationURL: destinationURL, progress: progress)
+    }
+
+    private static func decryptHybrid(containerURL: URL, privateKey: PrivateKeyMaterial,
+                                      destinationURL: URL,
+                                      progress: ProgressHandler?) throws -> URL {
+        guard #available(macOS 26, *) else { throw KeyMaterial.quantumSafeUnavailable }
+        let reader = try FileHandle(forReadingFrom: containerURL)
+        defer { try? reader.close() }
+        let prefix = try reader.read(upToCount: ContainerCodec.prefixBytes) ?? Data()
+        guard prefix.count >= ContainerCodec.prefixBytes else {
+            throw EngineError.unsupportedFormat("encrypted payload too short or corrupt")
+        }
+        let nonceLen = try ContainerCodec.nonceLen(forCipher: prefix[prefix.startIndex + ContainerCodec.magicBytes])
+        let headerSize = HybridHeader.headerSize(nonceLen: nonceLen)
+        var header = prefix
+        header.append(try reader.read(upToCount: headerSize - prefix.count) ?? Data())
+        let hh = try HybridHeader.parse(header)
+
+        let xPriv = KeyMaterial.x25519Private(fromSeed: privateKey.seed, ed25519Public: privateKey.ed25519Public)
+        let xPub = try KeyMaterial.x25519Public(fromEd25519: privateKey.ed25519Public)
+        let ssX = try KeyMaterial.sharedSecret(x25519Private: xPriv, ephemeralPublic: hh.ephemeralPublicKey)
+        // ML-KEM implicit rejection: a wrong key or tampered ciphertext yields an
+        // unrelated secret, so the first chunk's tag fails (generic authFailure).
+        let kemKey = try KeyMaterial.mlkemPrivate(fromEd25519Seed: privateKey.seed)
+        let ssKem: Data
+        do { ssKem = try kemKey.decapsulate(hh.kemCiphertext).withUnsafeBytes { Data($0) } } catch {
+            throw EngineError.authFailure
+        }
+        let key = KeyMaterial.deriveHybridKey(
+            x25519Shared: ssX, mlkemShared: ssKem, ephemeralPublicKey: hh.ephemeralPublicKey,
+            recipientXPublic: xPub, kemCiphertext: hh.kemCiphertext,
+            mlkemPublic: kemKey.publicKey.rawRepresentation)
+
+        return try openStream(reader: reader, header: header, cipher: hh.cipher, key: key,
+                              baseNonce: hh.baseNonce, chunkLen: hh.chunkLen,
+                              total: max(0, fileSize(of: containerURL) - Int64(headerSize)),
+                              destinationURL: destinationURL, progress: progress)
+    }
+
+    /// Write `header`, then `fileURL` sealed as AES-GCM chunks, to a staged temp
+    /// that is published only after the whole stream is sealed.
+    private static func sealFile(_ fileURL: URL, header: Data, key: Data, baseNonce: Data,
+                                 chunkLen: UInt32, destinationURL: URL,
+                                 progress: ProgressHandler?) throws -> URL {
+        let publisher = SafeOutputPublisher(destinationURL: destinationURL)
+        let fh = try publisher.start()
+        var processed: Int64 = 0
+        let total = fileSize(of: fileURL)
+        do {
+            try fh.write(contentsOf: header)
+            let crypto = AesGcmChunkCrypto(key: key, header: header, baseNonce: baseNonce,
+                                           chunkLen: Int(chunkLen))
+            let enc = ChunkedEncryptor(crypto: crypto) { chunk in
+                try Cancellation.checkChunkCancellation()
+                processed += Int64(chunk.count)
+                progress?(EngineProgress(bytesProcessed: processed, totalBytes: total))
+                try fh.write(contentsOf: chunk)
+            }
+            try streamFilePieces(fileURL) { try enc.write($0) }
+            try enc.finish()
+            try publisher.publish(fh: fh)
+            return destinationURL
+        } catch {
+            publisher.abort()
+            throw error
+        }
+    }
+
+    /// Decrypt the chunks following `header` from `reader` to a staged temp that
+    /// is published only after every chunk authenticates.
+    private static func openStream(reader: FileHandle, header: Data, cipher: UInt8, key: Data,
+                                   baseNonce: Data, chunkLen: UInt32, total: Int64,
+                                   destinationURL: URL, progress: ProgressHandler?) throws -> URL {
+        let publisher = SafeOutputPublisher(destinationURL: destinationURL)
+        let fh = try publisher.start()
+        var processed: Int64 = 0
+        do {
+            let crypto: any ChunkDecrypting
+            switch cipher {
+            case ContainerCodec.cipherAES:
+                crypto = AesGcmChunkCrypto(key: key, header: header, baseNonce: baseNonce, chunkLen: Int(chunkLen))
+            case ContainerCodec.cipherXChaCha20:
+                crypto = XChaCha20ChunkCrypto(key: key, header: header, baseNonce: baseNonce, chunkLen: Int(chunkLen))
+            default:
+                throw EngineError.unsupportedFormat("unsupported cipher: \(cipher)")
+            }
+            let dec = ChunkedDecryptor(crypto: crypto)
+            let blockSize = dec.blockSize
+            try dec.run(reader: { try? reader.read(upToCount: blockSize) }) { plain in
+                try Cancellation.checkChunkCancellation()
+                processed += Int64(plain.count)
+                progress?(EngineProgress(bytesProcessed: processed, totalBytes: total))
+                try fh.write(contentsOf: plain)
+            }
+            try publisher.publish(fh: fh)
+            return destinationURL
+        } catch {
+            publisher.abort()
             throw error
         }
     }

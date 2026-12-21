@@ -14,11 +14,12 @@ struct EncryptView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
-            Text("Choose a file and the recipient's public key. The encrypted file can only be decrypted by the holder of the matching private key.")
+            Text("Choose a file and the recipient's quantum-safe public key (.pqpub). The encrypted .pqc file can only be decrypted by the holder of the matching private key.")
                 .foregroundStyle(.secondary)
 
             sourcePicker
             recipientPicker
+            quantumStatus
             destinationRow
 
             if viewModel.isRunning {
@@ -59,6 +60,64 @@ struct EncryptView: View {
             Spacer()
             Button("Choose Recipient Key…") { openRecipientKey() }
         }
+    }
+
+    /// Quantum-safe status for the chosen key. A plain key is refused by default:
+    /// the panel explains how the recipient makes a .pqpub, and offers a clearly
+    /// labelled opt-out for a classic (.pkcrypt) file.
+    @ViewBuilder private var quantumStatus: some View {
+        if let recipient = viewModel.recipient {
+            if recipient.isQuantumSafe {
+                if PKCryptEngine.supportsQuantumSafe {
+                    Label("Quantum-safe: X25519 + ML-KEM-768 (NIST FIPS 203). Saves a .pqc file.",
+                          systemImage: "checkmark.shield")
+                        .font(.callout)
+                        .foregroundStyle(.green)
+                } else {
+                    Label("Quantum-safe (.pqc) files need macOS 26 or later.",
+                          systemImage: "exclamationmark.triangle")
+                        .font(.callout)
+                        .foregroundStyle(.red)
+                }
+            } else {
+                VStack(alignment: .leading, spacing: 8) {
+                    Label("This key is not quantum-safe", systemImage: "exclamationmark.shield")
+                        .font(.headline)
+                        .foregroundStyle(.orange)
+                    Text(Self.notQuantumSafeHelp(isRSA: { if case .rsa = recipient { return true }; return false }()))
+                        .font(.callout)
+                        .textSelection(.enabled)
+                    Toggle("Encrypt without quantum protection (saves a .pkcrypt file)",
+                           isOn: $viewModel.allowClassic)
+                    if viewModel.allowClassic {
+                        Text("A future quantum computer could decrypt a copy of this file made today.")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+                }
+                .padding(10)
+                .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+            }
+        }
+    }
+
+    /// The same steps the command-line tools print, for the recipient to follow.
+    static func notQuantumSafeHelp(isRSA: Bool) -> String {
+        if isRSA {
+            return """
+            RSA keys cannot be made quantum-safe. Ask the recipient to make an Ed25519 key \
+            and its quantum-safe key once, then send you the .pqpub file:
+                ssh-keygen -t ed25519
+                pkcrypt pq-pubkey ~/.ssh/id_ed25519
+            (In CryptFile: Decrypt tab → choose the private key → Create Quantum-Safe Public Key…)
+            """
+        }
+        return """
+        Ask the recipient to make their quantum-safe public key once (and again for any \
+        new key), then send you the .pqpub file and choose it here:
+            pkcrypt pq-pubkey ~/.ssh/id_ed25519
+        (In CryptFile: Decrypt tab → choose the private key → Create Quantum-Safe Public Key…)
+        """
     }
 
     private var destinationRow: some View {
@@ -148,14 +207,16 @@ struct EncryptView: View {
         viewModel.setInput(url)
         if viewModel.destination == nil || !viewModel.isCustomDestination {
             // D-14: the default destination follows the input live (CLI-derived) unless
-            // the user has overridden it with a Change… NSSavePanel (D-15).
-            viewModel.setDestination(OutputPath.destination(encrypting: url))
+            // the user has overridden it with a Change… NSSavePanel (D-15). Its
+            // extension follows the key: .pqc (quantum-safe) or .pkcrypt (classic).
+            viewModel.setDestination(OutputPath.destination(encrypting: url,
+                                                            quantumSafe: viewModel.encryptsQuantumSafe))
         }
     }
 
     private func openRecipientKey() {
         let panel = NSOpenPanel()
-        panel.title = "Choose the recipient's public key"
+        panel.title = "Choose the recipient's quantum-safe public key (.pqpub)"
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
@@ -169,6 +230,7 @@ struct EncryptView: View {
             switch recipient {
             case .ed25519: typeName = "Ed25519"
             case .rsa: typeName = "RSA"
+            case .hybrid: typeName = "Quantum-safe (Ed25519 + ML-KEM-768)"
             }
             // D-08 recipient identity summary: type + comment + truncated
             // fingerprint — never the raw key bytes (T-03-11).

@@ -16,11 +16,12 @@ struct DecryptView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
-            Text("Choose an encrypted (.pkcrypt) file and the matching private key. Only the holder of the key that matches the encryption can open it.")
+            Text("Choose an encrypted file (.pqc or .pkcrypt) and the matching private key. Only the holder of the key that matches the encryption can open it.")
                 .foregroundStyle(.secondary)
 
             containerPicker
             keyPicker
+            quantumSafeKeyRow
             destinationRow
 
             if viewModel.isRunning {
@@ -41,7 +42,7 @@ struct DecryptView: View {
         HStack {
             VStack(alignment: .leading, spacing: 4) {
                 Text("Encrypted file").font(.headline)
-                Text(viewModel.inputSummary ?? "No .pkcrypt file selected")
+                Text(viewModel.inputSummary ?? "No .pqc or .pkcrypt file selected")
                     .font(.callout)
                     .foregroundStyle(viewModel.inputURL == nil ? .secondary : .primary)
             }
@@ -63,11 +64,32 @@ struct DecryptView: View {
         }
     }
 
+    /// Recipient set-up: make the quantum-safe public key (.pqpub) for the chosen
+    /// Ed25519 private key, to send to people who encrypt files for you. Same
+    /// file as `pkcrypt pq-pubkey`.
+    @ViewBuilder private var quantumSafeKeyRow: some View {
+        if case .ed25519 = viewModel.privateKey {
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Your quantum-safe public key").font(.headline)
+                    Text(PKCryptEngine.supportsQuantumSafe
+                         ? "Send this .pqpub file to people who encrypt files for you. Make one for each Ed25519 key, including any new key you create."
+                         : "Making a quantum-safe key needs macOS 26 or later.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Create Quantum-Safe Public Key…") { saveQuantumSafePublicKey() }
+                    .disabled(!PKCryptEngine.supportsQuantumSafe || viewModel.isRunning)
+            }
+        }
+    }
+
     private var destinationRow: some View {
         HStack {
             VStack(alignment: .leading, spacing: 4) {
                 Text("Save to").font(.headline)
-                Text(viewModel.destination?.path ?? "Choose a .pkcrypt file to set the default")
+                Text(viewModel.destination?.path ?? "Choose an encrypted file to set the default")
                     .font(.callout)
                     .foregroundStyle(viewModel.destination == nil ? .secondary : .primary)
                     .textSelection(.enabled)
@@ -123,7 +145,7 @@ struct DecryptView: View {
             }
         } else if let path = viewModel.outputPath {
             VStack(alignment: .leading, spacing: 6) {
-                Text("Decrypted").font(.headline)
+                Text(viewModel.outputTitle ?? "Decrypted").font(.headline)
                 Text(path).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
                 Button("Show in Finder") {
                     NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
@@ -138,10 +160,9 @@ struct DecryptView: View {
         let panel = NSOpenPanel()
         panel.title = "Choose an encrypted file to decrypt"
         panel.allowsMultipleSelection = false
-        if let pkcryptType = UTType(filenameExtension: "pkcrypt") {
-            // D-10: default-filter to .pkcrypt but allow "All files" (.data).
-            panel.allowedContentTypes = [pkcryptType, .data]
-        }
+        // D-10: default-filter to .pqc / .pkcrypt but allow "All files" (.data);
+        // the file type is read from its header, not its name.
+        panel.allowedContentTypes = ["pqc", "pkcrypt"].compactMap { UTType(filenameExtension: $0) } + [.data]
         guard panel.runModal() == .OK, let url = panel.url else { return }
         viewModel.setInput(url)
         if viewModel.destination == nil || !viewModel.isCustomDestination {
@@ -171,11 +192,33 @@ struct DecryptView: View {
             // fingerprint — never the raw private key bytes (T-03-11).
             var parts = ["\(typeName) private key"]
             parts.append("· \(fp)")
-            viewModel.selectPrivateKey(priv, summary: parts.joined(separator: " "))
+            viewModel.selectPrivateKey(priv, summary: parts.joined(separator: " "),
+                                       fileName: url.lastPathComponent)
         } catch let e as EngineError {
             viewModel.reportPickerError(e)   // D-13 passphrase guard via the D-20 seam
         } catch {
             viewModel.reportPickerError(.keyError("could not read the private key"))
+        }
+    }
+
+    private func saveQuantumSafePublicKey() {
+        let text: String
+        switch viewModel.quantumSafePublicKeyText() {
+        case .success(let t): text = t
+        case .failure(let e): viewModel.reportPickerError(e); return
+        }
+        let panel = NSSavePanel()
+        panel.title = "Save your quantum-safe public key"
+        panel.message = "Send this file to people who encrypt files for you. It is public; nothing in it is secret."
+        panel.canCreateDirectories = true
+        panel.allowsOtherFileTypes = true
+        panel.nameFieldStringValue = (viewModel.privateKeyFileName ?? "id_ed25519") + ".pqpub"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try Data(text.utf8).write(to: url, options: .atomic)
+            viewModel.reportSaved(url.path)
+        } catch {
+            viewModel.reportPickerError(.ioError("could not save the key: \(error.localizedDescription)"))
         }
     }
 

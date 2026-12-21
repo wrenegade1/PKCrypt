@@ -232,6 +232,7 @@ final class FacadeRoutingTests: XCTestCase {
         vm.setMode(.encrypt)
         vm.setInput(input)
         vm.selectRecipient(try! KeySelection.detectAndParsePublic(TestFixtures.publicKeyData), summary: "Ed25519")
+        vm.allowClassic = true   // a plain .pub needs the explicit classic (.pkcrypt) opt-in
 
         // Pre-existing destination -> first run must collide.
         let first = dir.appendingPathComponent("in.bin.pkcrypt")
@@ -307,6 +308,7 @@ final class FacadeRoutingTests: XCTestCase {
         vm.setMode(.encrypt)
         vm.setInput(input)
         vm.selectRecipient(try! KeySelection.detectAndParsePublic(TestFixtures.publicKeyData), summary: "Ed25519")
+        vm.allowClassic = true   // a plain .pub needs the explicit classic (.pkcrypt) opt-in
         vm.setDestination(dir.appendingPathComponent("big.bin.pkcrypt"))
 
         XCTAssertTrue(vm.canRun)
