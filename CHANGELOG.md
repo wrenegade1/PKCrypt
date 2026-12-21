@@ -14,9 +14,15 @@ All notable changes to PKCrypt are documented here. This project follows
   decrypts with the same OpenSSH private key; the ML-KEM-768 keypair is derived
   from the Ed25519 seed with HKDF-SHA256. Requires `cryptography` with ML-KEM
   (tested with 49.0) and, for C++, OpenSSL 3.5 or later.
-- **Quantum-safety warning:** `pkcrypt encrypt` to a plain Ed25519 or RSA key
-  prints a warning on stderr that the file is not quantum-safe, and says how to
-  get a `.pqpub` key.
+- **Quantum-safe by default.** `encrypt` refuses a plain Ed25519 or RSA key
+  and prints step-by-step instructions for the recipient to make a `.pqpub`. A
+  `.pqpub` next to the `.pub` (same name) is used automatically, after checking
+  it belongs to the same key. `--classic` still encrypts to a plain key, with a
+  warning that the file is not quantum-safe. **Breaking:** scripts that encrypt
+  to a plain `.pub` need `--classic` or a `.pqpub`.
+- **`.pqc` extension** ("Post Quantum Crypt") for quantum-safe files;
+  `--classic` files keep `.pkcrypt`. Decrypt strips either and reads the type
+  from the header, not the name.
 - **Tests:** `tests/test_hybrid.py` covers known-answer vectors for the key
   derivation, round trips, wrong-key and header-tamper rejection, the CLI, and
   C++ / Python interop in every direction.

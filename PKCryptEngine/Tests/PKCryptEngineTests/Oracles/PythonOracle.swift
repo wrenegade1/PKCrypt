@@ -116,7 +116,7 @@ enum PythonOracle {
 
     /// Oracle encrypts `input` for `pubKey` to `output`.
     static func encrypt(pubKey: URL, input: URL, output: URL) -> OracleOutcome {
-        cli(["encrypt", pubKey.path, input.path, output.path], output: output)
+        cli(["encrypt", "--classic", pubKey.path, input.path, output.path], output: output)
     }
 
     /// Generate an XChaCha20 (cipher 0x01) container via the Python LIBRARY API —

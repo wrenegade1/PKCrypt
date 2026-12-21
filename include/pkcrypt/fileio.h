@@ -108,11 +108,18 @@ std::string display_safe(const std::string& s);
 // `base` if nothing exists there, else the first of base.1, base.2, ... free.
 std::string unused_path(const std::string& base);
 
-// Derive an encrypted output path: <input>.pkcrypt  (unless it would collide).
-std::string encrypted_output_path(const std::string& input_path);
+// Default encrypted-file extensions: quantum-safe hybrid files use ".pqc"
+// ("Post Quantum Crypt"); plain Ed25519 / RSA files (--classic) use ".pkcrypt".
+constexpr char QUANTUM_SAFE_EXT[] = ".pqc";
+constexpr char CLASSIC_EXT[] = ".pkcrypt";
 
-// Derive a decrypted output path: strips a trailing ".pkcrypt", or appends
-// ".decrypted" otherwise (never overwrites an existing file).
+// Derive an encrypted output path: <input><ext>.
+std::string encrypted_output_path(const std::string& input_path,
+                                  const std::string& ext = CLASSIC_EXT);
+
+// Derive a decrypted output path: strips a trailing ".pqc" or ".pkcrypt", or
+// appends ".decrypted" otherwise (never overwrites an existing file). The file
+// type is read from its header, never from the name.
 std::string decrypted_output_path(const std::string& input_path);
 
 } // namespace pkcrypt

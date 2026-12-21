@@ -53,19 +53,25 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
         epilog=(
             "examples:\n"
-            "  pkcrypt encrypt alice_id_ed25519.pub secret.tgz\n"
-            "         -> secret.tgz.pkcrypt   (needs only alice's PUBLIC key)\n"
-            "  pkcrypt decrypt ~/.ssh/id_ed25519 secret.tgz.pkcrypt\n"
+            "  pkcrypt encrypt alice_id_ed25519.pqpub secret.tgz\n"
+            "         -> secret.tgz.pqc       (needs only alice's PUBLIC key)\n"
+            "  pkcrypt decrypt ~/.ssh/id_ed25519 secret.tgz.pqc\n"
             "         -> secret.tgz           (run on alice's Mac with her PRIVATE key)\n"
-            "  pkcrypt encrypt alice_id_ed25519.pub photos/\n"
-            "         -> photos.pkcrypt       (a folder is zipped, then encrypted)\n"
-            "  pkcrypt decrypt ~/.ssh/id_ed25519 photos.pkcrypt\n"
+            "  pkcrypt encrypt alice_id_ed25519.pqpub photos/\n"
+            "         -> photos.pqc           (a folder is zipped, then encrypted)\n"
+            "  pkcrypt decrypt ~/.ssh/id_ed25519 photos.pqc\n"
             "         -> photos/              (and recreated as a folder)\n"
             "\n"
-            "post-quantum (hybrid X25519 + ML-KEM-768):\n"
+            "quantum-safe keys (hybrid X25519 + ML-KEM-768, the default):\n"
+            "  encrypt needs the recipient's .pqpub key. Each recipient makes one\n"
+            "  once per Ed25519 key (and for every new key they create):\n"
+            "  ssh-keygen -t ed25519                     (only if they have no key yet)\n"
             "  pkcrypt pq-pubkey ~/.ssh/id_ed25519\n"
-            "         -> ~/.ssh/id_ed25519.pqpub   (alice shares this instead of .pub)\n"
+            "         -> ~/.ssh/id_ed25519.pqpub   (alice shares this with her .pub)\n"
             "  pkcrypt encrypt alice_id_ed25519.pqpub secret.tgz\n"
+            "  A .pqpub next to the .pub (alice_id_ed25519.pqpub beside\n"
+            "  alice_id_ed25519.pub) is used automatically. --classic encrypts to a\n"
+            "  plain .pub without quantum protection (output: .pkcrypt).\n"
             "\n"
             "exit status: 0 success, 1 failed (nothing written), 2 usage or key\n"
             "error, 3 partial result (decrypt --salvage)\n"
@@ -82,7 +88,11 @@ def _build_parser() -> argparse.ArgumentParser:
                           "hybrid), or an OpenSSH id_ed25519.pub / id_rsa.pub")
     enc.add_argument("input_file", help="file or folder to encrypt")
     enc.add_argument("output_file", nargs="?", default=None,
-                     help="output path (default: <input>.pkcrypt)")
+                     help="output path (default: <input>.pqc, or <input>.pkcrypt "
+                          "with --classic)")
+    enc.add_argument("--classic", action="store_true",
+                     help="allow encrypting to a plain Ed25519 or RSA key without "
+                          "post-quantum protection (refused by default)")
     enc.add_argument("--skip-large", action="store_true",
                      help="when encrypting a folder, leave out files too large for "
                           "its ZIP archive (over 2 GiB) instead of failing; each "
@@ -104,9 +114,9 @@ def _build_parser() -> argparse.ArgumentParser:
     dec = sub.add_parser("decrypt", help="decrypt a file with your private key")
     dec.add_argument("private_key",
                      help="your OpenSSH private key (~/.ssh/id_ed25519)")
-    dec.add_argument("input_file", help="the .pkcrypt file to decrypt")
+    dec.add_argument("input_file", help="the .pqc or .pkcrypt file to decrypt")
     dec.add_argument("output_file", nargs="?", default=None,
-                     help="output path (default: strips .pkcrypt)")
+                     help="output path (default: strips .pqc / .pkcrypt)")
     dec.add_argument("--passphrase", action="store_true",
                      help="prompt for the private key passphrase")
     dec.add_argument("--salvage", action="store_true",
@@ -132,15 +142,67 @@ def _quantum_warning(key_type: str) -> str:
            if key_type == "rsa" else
            "ask the recipient to run 'pkcrypt pq-pubkey <private key>' and send\n"
            "warning: you the .pqpub file, then encrypt to that instead")
-    return (f"warning: this file's key is protected with {algo} key exchange, which is "
-            f"NOT quantum-safe.\n"
+    return (f"warning: --classic: this file's key is protected with {algo} key exchange, "
+            f"which is NOT quantum-safe.\n"
             f"warning: a future quantum computer could recover the key from a copy of "
             f"the .pkcrypt file made today.\n"
             f"warning: for post-quantum protection, {fix}.")
 
 
+def _pq_sibling(pub_path: str):
+    """alice.pqpub for alice.pub (where pq-pubkey puts it), or None."""
+    return pub_path[:-4] + ".pqpub" if pub_path.endswith(".pub") else None
+
+
+def pq_setup_help(pub_path: str, key_type: str) -> str:
+    """Why a plain key is refused, and how the recipient makes a .pqpub key.
+    Kept word for word the same as the C++ binary."""
+    if key_type == "rsa":
+        head = (f"error: {pub_path} is an RSA key, which is not quantum-safe and cannot be\n"
+                f"made quantum-safe.\n"
+                f"To fix this, the recipient makes an Ed25519 key and its .pqpub key once:\n"
+                f"    ssh-keygen -t ed25519\n"
+                f"    pkcrypt pq-pubkey ~/.ssh/id_ed25519\n"
+                f"and sends you ~/.ssh/id_ed25519.pqpub to encrypt to.\n")
+    else:
+        sibling = _pq_sibling(pub_path) or pub_path + ".pqpub"
+        head = (f"error: {pub_path} is not quantum-safe on its own, and there is no\n"
+                f"{sibling} next to it.\n"
+                f"To fix this, the recipient makes a .pqpub key once (and again for any\n"
+                f"new key they create), using their PRIVATE key:\n"
+                f"    pkcrypt pq-pubkey ~/.ssh/id_ed25519      (add --passphrase if it has one)\n"
+                f"and sends you the .pqpub file. Encrypt to it, or save it as\n"
+                f"{sibling} so it is used automatically.\n")
+    return head + "To encrypt without quantum protection anyway, add --classic."
+
+
+def _resolve_recipient(pub_path: str, classic: bool):
+    """The key to encrypt to: a .pqpub (given, or found next to the .pub), or
+    a plain key with --classic. Returns (key, pqpub path used or None), or
+    (None, None) after printing why a plain key is refused."""
+    key = keys.load_public_key(pub_path)
+    if key.type == "hybrid" or classic:
+        return key, None
+    sibling = _pq_sibling(pub_path)
+    if key.type == "ed25519" and sibling and os.path.exists(sibling):
+        pq = keys.load_public_key(sibling)
+        if pq.type != "hybrid" or pq.key.ed25519_public != key.key.public_bytes_raw():
+            raise keys.KeyError_(
+                f"{sibling} does not belong to the same key as {pub_path}; ask the "
+                f"recipient for a fresh .pqpub file")
+        return pq, sibling
+    print(_display_safe_lines(pq_setup_help(pub_path, key.type)), file=sys.stderr)
+    return None, None
+
+
+def _display_safe_lines(text: str) -> str:
+    return "\n".join(_display_safe(line) for line in text.split("\n"))
+
+
 def cmd_encrypt(args) -> int:
-    recipient_pub = keys.load_public_key(args.recipient_public_key)
+    recipient_pub, pq_used = _resolve_recipient(args.recipient_public_key, args.classic)
+    if recipient_pub is None:
+        return EXIT_USAGE
     hybrid = recipient_pub.key if recipient_pub.type == "hybrid" else None
     if not hybrid:
         print(_quantum_warning(recipient_pub.type), file=sys.stderr)
@@ -170,7 +232,8 @@ def cmd_encrypt(args) -> int:
         print(f"error: give an output path when encrypting {args.input_file!r}",
               file=sys.stderr)
         return EXIT_USAGE
-    out_path = args.output_file or files.encrypted_output_path(args.input_file)
+    out_path = args.output_file or files.encrypted_output_path(
+        args.input_file, files.QUANTUM_SAFE_EXT if hybrid else files.CLASSIC_EXT)
     stats = archive.ArchiveStats()
     # Stream chunk-by-chunk so large inputs never load into memory. A folder
     # is zipped straight into the encryptor; no plaintext archive touches disk.
@@ -203,7 +266,8 @@ def cmd_encrypt(args) -> int:
         print(f"warning: skipped {_display_safe(path)} ({_human_size(size)}, over the "
               f"2 GiB ZIP limit) - it is NOT in {out_path}", file=sys.stderr)
     print(f"Encrypted {args.input_file} -> {out_path}")
-    print(f"  recipient : {args.recipient_public_key}")
+    print(f"  recipient : {args.recipient_public_key}"
+          + (f" (quantum-safe key {pq_used})" if pq_used else ""))
     if hybrid:
         print("  protection: post-quantum hybrid (X25519 + ML-KEM-768)")
     if is_dir:
@@ -283,8 +347,10 @@ def cmd_pq_pubkey(args) -> int:
     os.chmod(out_path, 0o644)   # a public key: readable like id_ed25519.pub
     print(f"Wrote post-quantum hybrid public key {out_path}")
     print("  protection: X25519 + ML-KEM-768 (NIST FIPS 203)")
-    print(f"Share {out_path} instead of your .pub file. Files encrypted to it are")
-    print(f"decrypted with {args.private_key}, as before.")
+    print(f"Next: send {out_path} to everyone who encrypts files for you, along")
+    print("with your .pub. If they save it next to your .pub, it is used automatically.")
+    print(f"You decrypt with {args.private_key} as before. Run pq-pubkey again whenever")
+    print("you make a new Ed25519 key, and send the new .pqpub.")
     return EXIT_OK
 
 

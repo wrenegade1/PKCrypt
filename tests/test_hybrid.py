@@ -151,12 +151,86 @@ def test_cli_hybrid_has_no_quantum_warning(alice, tmp_path):
     assert (tmp_path / "out").read_bytes() == b"hello"
 
 
-def test_cli_classic_key_warns_and_points_to_pq_pubkey(alice, tmp_path):
+TOOLS = {"py": PY, "cpp": [BIN]}
+both_tools = pytest.mark.parametrize(
+    "tool", ["py", pytest.param("cpp", marks=needs_cpp)])
+
+
+def _plain_ed25519(tmp_path, name="bob"):
+    priv = tmp_path / name
+    subprocess.run(["ssh-keygen", "-t", "ed25519", "-N", "", "-q", "-f", str(priv)],
+                   check=True)
+    return priv, Path(str(priv) + ".pub")
+
+
+@both_tools
+def test_plain_key_refused_by_default_with_instructions(tool, tmp_path):
+    priv, pub = _plain_ed25519(tmp_path)
     src = tmp_path / "f.txt"
     src.write_bytes(b"hello")
-    r = run(*PY, "encrypt", str(alice["priv"]) + ".pub", src, tmp_path / "f.pkcrypt")
-    assert r.returncode == 0
-    assert "NOT quantum-safe" in r.stderr and "pq-pubkey" in r.stderr
+    r = run(*TOOLS[tool], "encrypt", pub, src, tmp_path / "f.pkcrypt")
+    assert r.returncode == 2
+    assert not (tmp_path / "f.pkcrypt").exists()
+    assert "not quantum-safe" in r.stderr
+    assert "pkcrypt pq-pubkey ~/.ssh/id_ed25519" in r.stderr
+    assert f"{tmp_path}/bob.pqpub" in r.stderr and "--classic" in r.stderr
+
+
+def test_refusal_text_identical_in_both_tools(tmp_path):
+    if not BIN.exists():
+        pytest.skip("C++ binary not built")
+    _, pub = _plain_ed25519(tmp_path)
+    rsa_priv = tmp_path / "r"
+    subprocess.run(["ssh-keygen", "-t", "rsa", "-b", "2048", "-N", "", "-q",
+                    "-f", str(rsa_priv)], check=True)
+    for key in (pub, str(rsa_priv) + ".pub"):
+        a = run(*PY, "encrypt", key, pub, tmp_path / "x")
+        b = run(BIN, "encrypt", key, pub, tmp_path / "x")
+        assert a.returncode == b.returncode == 2
+        assert a.stderr == b.stderr
+
+
+@both_tools
+def test_rsa_refused_by_default(tool, tmp_path):
+    rsa_priv = tmp_path / "id_rsa"
+    subprocess.run(["ssh-keygen", "-t", "rsa", "-b", "2048", "-N", "", "-q",
+                    "-f", str(rsa_priv)], check=True)
+    r = run(*TOOLS[tool], "encrypt", str(rsa_priv) + ".pub", rsa_priv, tmp_path / "x")
+    assert r.returncode == 2
+    assert "RSA key" in r.stderr and "ssh-keygen -t ed25519" in r.stderr
+
+
+@both_tools
+def test_classic_flag_warns_and_makes_classic_file(tool, tmp_path):
+    priv, pub = _plain_ed25519(tmp_path)
+    src = tmp_path / "f.txt"
+    src.write_bytes(b"hello")
+    r = run(*TOOLS[tool], "encrypt", "--classic", pub, src, tmp_path / "f.pkcrypt")
+    assert r.returncode == 0, r.stderr
+    assert "--classic" in r.stderr and "NOT quantum-safe" in r.stderr
+    assert (tmp_path / "f.pkcrypt").read_bytes()[:8] == b"PKCRYPT\x02"
+
+
+@both_tools
+def test_pqpub_beside_pub_used_automatically(tool, alice, tmp_path):
+    src = tmp_path / "f.txt"
+    src.write_bytes(b"hello")
+    r = run(*TOOLS[tool], "encrypt", str(alice["priv"]) + ".pub", src, tmp_path / "f.pkcrypt")
+    assert r.returncode == 0, r.stderr
+    assert "NOT quantum-safe" not in r.stderr
+    assert "quantum-safe key" in r.stdout and "ML-KEM-768" in r.stdout
+    assert (tmp_path / "f.pkcrypt").read_bytes()[:8] == b"PKCRYPT\x04"
+    r = run(*TOOLS[tool], "decrypt", alice["priv"], tmp_path / "f.pkcrypt", tmp_path / "out")
+    assert r.returncode == 0 and (tmp_path / "out").read_bytes() == b"hello"
+
+
+@both_tools
+def test_mismatched_pqpub_beside_pub_rejected(tool, alice, tmp_path):
+    _, bob_pub = _plain_ed25519(tmp_path)
+    (tmp_path / "bob.pqpub").write_bytes(alice["pqpub"].read_bytes())   # wrong key
+    r = run(*TOOLS[tool], "encrypt", bob_pub, bob_pub, tmp_path / "x")
+    assert r.returncode == 2 and "does not belong to the same key" in r.stderr
+    assert not (tmp_path / "x").exists()
 
 
 def test_cli_pq_pubkey_refuses_rsa_and_overwrite(alice, tmp_path):
@@ -232,3 +306,40 @@ def test_cpp_rejects_wrong_key_and_tamper(alice, tmp_path):
     (tmp_path / "t").write_bytes(bytes(ct))
     assert run(BIN, "decrypt", alice["priv"], tmp_path / "t", tmp_path / "o2").returncode == 1
     assert not (tmp_path / "o1").exists() and not (tmp_path / "o2").exists()
+
+
+# --- file names: .pqc for quantum-safe, .pkcrypt for --classic -------------
+
+@both_tools
+def test_default_extensions(tool, alice, tmp_path):
+    for name, classic, ext in (("q.txt", False, ".pqc"), ("c.txt", True, ".pkcrypt")):
+        src = tmp_path / name
+        src.write_bytes(b"data " + name.encode())
+        flags = ["--classic"] if classic else []
+        r = run(*TOOLS[tool], "encrypt", *flags, str(alice["priv"]) + ".pub", src)
+        assert r.returncode == 0, r.stderr
+        enc = Path(str(src) + ext)
+        assert enc.exists()
+        src.unlink()
+        r = run(*TOOLS[tool], "decrypt", alice["priv"], enc)    # strips the extension
+        assert r.returncode == 0, r.stderr
+        assert src.read_bytes() == b"data " + name.encode()
+
+
+@both_tools
+def test_folder_gets_pqc(tool, alice, tmp_path):
+    d = tmp_path / "photos"
+    d.mkdir()
+    (d / "a.jpg").write_bytes(b"jpeg")
+    r = run(*TOOLS[tool], "encrypt", alice["pqpub"], str(d) + "/")
+    assert r.returncode == 0, r.stderr
+    assert (tmp_path / "photos.pqc").exists()
+
+
+def test_type_comes_from_header_not_name(alice, tmp_path):
+    """A quantum-safe file renamed to .pkcrypt (or the reverse) still decrypts."""
+    src = tmp_path / "f"
+    src.write_bytes(b"x")
+    assert run(*PY, "encrypt", alice["pqpub"], src, tmp_path / "f.pkcrypt").returncode == 0
+    r = run(*PY, "decrypt", alice["priv"], tmp_path / "f.pkcrypt", tmp_path / "out")
+    assert r.returncode == 0 and (tmp_path / "out").read_bytes() == b"x"

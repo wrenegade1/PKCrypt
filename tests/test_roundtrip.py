@@ -117,7 +117,7 @@ def test_ed25519_to_x25519_consistency(keypair):
 # ---------------------------------------------------------------------------
 
 def _encrypt(pub_path, in_path, out_path=None, capsys=None):
-    args = ["encrypt", pub_path, in_path] + ([out_path] if out_path else [])
+    args = ["encrypt", "--classic", pub_path, in_path] + ([out_path] if out_path else [])
     return cli_main(args)
 
 
@@ -126,7 +126,7 @@ def test_cli_encrypt_decrypt_roundtrip(keypair, tmp_path, capsys):
     src.write_bytes(b"hello from the test suite\n" * 3)
 
     # Encrypt with only the public key.
-    rc = cli_main(["encrypt", keypair["pub_path"], str(src)])
+    rc = cli_main(["encrypt", "--classic", keypair["pub_path"], str(src)])
     assert rc == 0
     encrypted = tmp_path / "secret.txt.pkcrypt"
     assert encrypted.exists()
@@ -142,7 +142,7 @@ def test_cli_encrypt_decrypt_roundtrip(keypair, tmp_path, capsys):
 def test_cli_wrong_key_fails_cleanly(keypair, other_keypair, tmp_path, capsys):
     src = tmp_path / "s.txt"
     src.write_bytes(b"data")
-    cli_main(["encrypt", keypair["pub_path"], str(src)])
+    cli_main(["encrypt", "--classic", keypair["pub_path"], str(src)])
     encrypted = tmp_path / "s.txt.pkcrypt"
     rc = cli_main(["decrypt", other_keypair["priv_path"], str(encrypted)])
     assert rc != 0
@@ -152,7 +152,7 @@ def test_cli_wrong_key_fails_cleanly(keypair, other_keypair, tmp_path, capsys):
 def test_output_path_nonexistent_for_decrypt(keypair, tmp_path):
     src = tmp_path / "report.tar.gz"
     src.write_bytes(b"\x00" * 100)
-    cli_main(["encrypt", keypair["pub_path"], str(src)])  # -> report.tar.gz.pkcrypt
+    cli_main(["encrypt", "--classic", keypair["pub_path"], str(src)])  # -> report.tar.gz.pkcrypt
     cli_main(["decrypt", keypair["priv_path"], str(src) + ".pkcrypt"])
     # Since original is still present, a non-clobbering path is used.
     dec = tmp_path / "report.tar.gz.pkcrypt.decrypted"
@@ -256,7 +256,7 @@ def test_extension_and_reordering_rejected(keypair):
 def test_cli_empty_file_roundtrip(keypair, tmp_path):
     src = tmp_path / "empty"
     src.write_bytes(b"")
-    assert cli_main(["encrypt", keypair["pub_path"], str(src)]) == 0
+    assert cli_main(["encrypt", "--classic", keypair["pub_path"], str(src)]) == 0
     assert cli_main(["decrypt", keypair["priv_path"],
                      str(tmp_path / "empty.pkcrypt")]) == 0
     assert (tmp_path / "empty.pkcrypt.decrypted").read_bytes() == b""
@@ -265,7 +265,7 @@ def test_cli_empty_file_roundtrip(keypair, tmp_path):
 def test_cli_truncated_file_leaves_no_output(keypair, tmp_path, capsys):
     src = tmp_path / "big.bin"
     src.write_bytes(os.urandom(core.DEFAULT_CHUNK_LEN * 2))
-    assert cli_main(["encrypt", keypair["pub_path"], str(src)]) == 0
+    assert cli_main(["encrypt", "--classic", keypair["pub_path"], str(src)]) == 0
     enc = tmp_path / "big.bin.pkcrypt"
     # Drop the final chunk: the remaining chunks are all individually valid.
     enc.write_bytes(enc.read_bytes()[:-(core.DEFAULT_CHUNK_LEN + core._TAG_BYTES)])
@@ -277,7 +277,7 @@ def test_cli_truncated_file_leaves_no_output(keypair, tmp_path, capsys):
 def test_cli_tampered_chunk_leaves_no_output(keypair, tmp_path, capsys):
     src = tmp_path / "big.bin"
     src.write_bytes(os.urandom(core.DEFAULT_CHUNK_LEN * 2 + 5))
-    assert cli_main(["encrypt", keypair["pub_path"], str(src)]) == 0
+    assert cli_main(["encrypt", "--classic", keypair["pub_path"], str(src)]) == 0
     enc = tmp_path / "big.bin.pkcrypt"
     data = bytearray(enc.read_bytes())
     data[-3] ^= 0x01  # corrupt the last chunk; earlier chunks still decrypt

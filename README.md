@@ -10,16 +10,16 @@ decrypt it — using the same public / private key model as SSH.
 ```
   SENDER (any machine)                  RECIPIENT (any machine)
   ─────────────────────                 ─────────────────────────
-  pkcrypt encrypt alice.pub file.txt    pkcrypt decrypt ~/.ssh/id_ed25519 file.txt.pkcrypt
+  pkcrypt encrypt alice.pqpub file.txt  pkcrypt decrypt ~/.ssh/id_ed25519 file.txt.pqc
          │                                         ▲
          │   needs only Alice's PUBLIC key         │  needs only Alice's PRIVATE key
          ▼                                         │
-      file.txt.pkcrypt ───────── send ─────────────┘
+      file.txt.pqc ───────────── send ─────────────┘
 ```
 
-> You give someone your **public** key (`id_ed25519.pub`). They encrypt a file with it.
+> You give someone your **public** key (`id_ed25519.pqpub`). They encrypt a file with it.
 > You decrypt it on your machine with your **private** key (`id_ed25519`). Nobody else
-> can — not even the person who encrypted it.
+> can — not even the person who encrypted it, and not a future quantum computer.
 
 ```
                  ░░░░░░░░░▒▒▒
@@ -135,37 +135,73 @@ model behind SSH, Signal, and PGP — minus the key-management overhead.
 
 ## Quick start
 
+PKCrypt is **quantum-safe by default**: files are protected with X25519 *and*
+ML-KEM-768 (NIST FIPS 203), and get the extension **`.pqc`** ("Post Quantum
+Crypt"). Each recipient sets up once; after that, encrypting and decrypting are
+one command each.
+
+### Step 1 — recipient: set up your key (once per key)
+
 ```bash
-# 1. Get the recipient's public key (one line, nothing secret)
-cat ~/.ssh/id_ed25519.pub   # on the recipient's machine
+# Only if you don't have an Ed25519 SSH key yet (a passphrase is recommended):
+ssh-keygen -t ed25519
 
-# 2. Encrypt a file for them (needs only that public key)
-pkcrypt encrypt alice_id_ed25519.pub report.pdf
-# -> report.pdf.pkcrypt
+# Make your quantum-safe public key from your PRIVATE key:
+pkcrypt pq-pubkey ~/.ssh/id_ed25519            # add --passphrase if your key has one
+# -> ~/.ssh/id_ed25519.pqpub
+```
 
-# 3. Send it however you like (email, chat, USB, cloud)
+Send **`~/.ssh/id_ed25519.pqpub`** to everyone who will encrypt files for you
+(along with your usual `id_ed25519.pub` if you like). It is public; nothing in it
+is secret.
 
-# 4. Recipient decrypts on their machine with their private key
-pkcrypt decrypt ~/.ssh/id_ed25519 report.pdf.pkcrypt
+**Making a new key later?** Run `pkcrypt pq-pubkey` on the new key too, and send
+the new `.pqpub`. Each `.pqpub` belongs to exactly one private key. You can
+always remake a lost `.pqpub` from its private key: the result is identical.
+
+### Step 2 — sender: encrypt
+
+```bash
+pkcrypt encrypt alice_id_ed25519.pqpub report.pdf
+# -> report.pdf.pqc
+```
+
+If you keep the recipient's `.pqpub` next to their `.pub` under the same name
+(`alice_id_ed25519.pub` + `alice_id_ed25519.pqpub`), you can pass either one:
+the `.pqpub` is found and used automatically.
+
+### Step 3 — send it however you like (email, chat, USB, cloud)
+
+### Step 4 — recipient: decrypt with your private key
+
+```bash
+pkcrypt decrypt ~/.ssh/id_ed25519 report.pdf.pqc
 # -> report.pdf
 ```
 
-For a passphrase-protected RSA-4096 key, use the same commands with RSA paths:
+### Without a `.pqpub` (`--classic`)
+
+If you only have a plain `.pub` (or an RSA key), `encrypt` **refuses** and prints
+the setup steps above for the recipient. To encrypt without quantum protection
+anyway, add `--classic`; the result is a `.pkcrypt` file and a warning explains
+the risk:
 
 ```bash
-# Recipient: generate a key; enter a non-empty passphrase when prompted
-ssh-keygen -t rsa -b 4096 -f ~/.ssh/pkcrypt_rsa
-
-# Sender: encrypt using only the recipient's public key
-pkcrypt encrypt recipient_rsa.pub report.pdf
-
-# Recipient: unlock the private key at the terminal and decrypt
-pkcrypt decrypt --passphrase ~/.ssh/pkcrypt_rsa report.pdf.pkcrypt
+pkcrypt encrypt --classic alice_id_ed25519.pub report.pdf     # -> report.pdf.pkcrypt
 ```
 
-Share `pkcrypt_rsa.pub` with the sender as `recipient_rsa.pub`. The Python
-CLI accepts the same arguments via `python3 -m pkcrypt_lib`. Install `bcrypt`
-alongside `cryptography` to load passphrase-protected OpenSSH keys in Python.
+RSA keys can only be used this way, because they cannot be made quantum-safe.
+For a passphrase-protected RSA-4096 key:
+
+```bash
+ssh-keygen -t rsa -b 4096 -f ~/.ssh/pkcrypt_rsa                 # recipient
+pkcrypt encrypt --classic recipient_rsa.pub report.pdf          # sender
+pkcrypt decrypt --passphrase ~/.ssh/pkcrypt_rsa report.pdf.pkcrypt   # recipient
+```
+
+The Python CLI accepts the same arguments via `python3 -m pkcrypt_lib`. Install
+`bcrypt` alongside `cryptography` to load passphrase-protected OpenSSH keys in
+Python.
 
 ---
 
@@ -215,19 +251,23 @@ The resulting single binary `./pkcrypt` has no Python dependency at runtime.
 ## Usage
 
 ```bash
+# SET UP (recipient, once per key): make the quantum-safe public key
+pkcrypt pq-pubkey ~/.ssh/id_ed25519
+# -> ~/.ssh/id_ed25519.pqpub   (send this to people who encrypt for you)
+
 # ENCRYPT a file for someone (needs only their PUBLIC key)
-pkcrypt encrypt alice_id_ed25519.pub secrets.tgz
-# -> secrets.tgz.pkcrypt
+pkcrypt encrypt alice_id_ed25519.pqpub secrets.tgz
+# -> secrets.tgz.pqc
 
 # DECRYPT (their PRIVATE key)
-pkcrypt decrypt ~/.ssh/id_ed25519 secrets.tgz.pkcrypt
+pkcrypt decrypt ~/.ssh/id_ed25519 secrets.tgz.pqc
 # -> secrets.tgz
 
 # A whole FOLDER: compressed and encrypted into one file...
-pkcrypt encrypt alice_id_ed25519.pub photos/
-# -> photos.pkcrypt
+pkcrypt encrypt alice_id_ed25519.pqpub photos/
+# -> photos.pqc
 # ...and recreated as a folder when decrypted
-pkcrypt decrypt ~/.ssh/id_ed25519 photos.pkcrypt
+pkcrypt decrypt ~/.ssh/id_ed25519 photos.pqc
 # -> photos/
 ```
 
@@ -236,46 +276,47 @@ same commands, and files encrypted by either are decryptable by either.
 
 ### Realistic end-to-end workflow
 
-Imagine **Alice** wants to send a sensitive archive to **Bob**, who has the SSH keys
-in `~/.ssh`.
+Imagine **Alice** wants to send a sensitive archive to **Bob**, who has an
+Ed25519 SSH key in `~/.ssh`.
 
-**On Bob's machine**, Alice gets one thing — the public key (nothing secret):
+**On Bob's machine**, once, he makes his quantum-safe public key and sends it to
+Alice (it's public, so email or chat is fine):
 
 ```bash
 # Bob:
-cat ~/.ssh/id_ed25519.pub
-# ssh-ed25519 XXXXYYYYZZZZ... bob@macbook
+pkcrypt pq-pubkey ~/.ssh/id_ed25519
+# Wrote post-quantum hybrid public key /Users/bob/.ssh/id_ed25519.pqpub
+#   protection: X25519 + ML-KEM-768 (NIST FIPS 203)
 ```
-
-Bob sends that single line to Alice (email, chat — it's public anyway).
 
 **On Alice's machine**, she encrypts **without Bob's private key ever being present**:
 
 ```bash
-# Alice: save Bob's public key to a file, then
-pkcrypt encrypt bob_id_ed25519.pub sensitive-project.tar.gz
-# Encrypted sensitive-project.tar.gz -> sensitive-project.tar.gz.pkcrypt
-#   recipient: bob_id_ed25519.pub
-#   size: 2041 bytes
-# Hand sensitive-project.tar.gz.pkcrypt to the recipient; only they can decrypt it.
+# Alice: save Bob's key as bob_id_ed25519.pqpub, then
+pkcrypt encrypt bob_id_ed25519.pqpub sensitive-project.tar.gz
+# Encrypted sensitive-project.tar.gz -> sensitive-project.tar.gz.pqc
+#   recipient: bob_id_ed25519.pqpub
+#   protection: post-quantum hybrid (X25519 + ML-KEM-768)
+#   size: 3249 bytes
 ```
 
-Alice sends `sensitive-project.tar.gz.pkcrypt` to Bob over any channel.
+Alice sends `sensitive-project.tar.gz.pqc` to Bob over any channel.
 
-**Back on Bob's machine**, he decrypts with his private key:
+**Back on Bob's machine**, he decrypts with his usual private key:
 
 ```bash
 # Bob:
-pkcrypt decrypt ~/.ssh/id_ed25519 sensitive-project.tar.gz.pkcrypt
-# Decrypted sensitive-project.tar.gz.pkcrypt -> sensitive-project.tar.gz
+pkcrypt decrypt ~/.ssh/id_ed25519 sensitive-project.tar.gz.pqc
+# Decrypted sensitive-project.tar.gz.pqc -> sensitive-project.tar.gz
 ```
 
 ### Command reference
 
 | Command | Description |
 |---------|-------------|
-| `pkcrypt encrypt <pub> <file\|folder> [out]` | Encrypt a file or a whole folder for the holder of the public key `<pub>`. |
-| `pkcrypt decrypt <priv> <file> [out]` | Decrypt `<file>` (a `.pkcrypt` container) with private key `<priv>`; a folder is recreated as a folder. |
+| `pkcrypt pq-pubkey <priv> [out]` | Make the quantum-safe public key (`<priv>.pqpub`) for an Ed25519 private key. Run once per key. |
+| `pkcrypt encrypt <pub> <file\|folder> [out]` | Encrypt a file or a whole folder for the holder of `<pub>`: a `.pqpub` (or a `.pub` with its `.pqpub` beside it). Output: `<input>.pqc`. |
+| `pkcrypt decrypt <priv> <file> [out]` | Decrypt `<file>` (a `.pqc` or `.pkcrypt` file) with private key `<priv>`; a folder is recreated as a folder. |
 | `pkcrypt version` | Print the version. |
 | `pkcrypt --help` / `-h` | Show usage. |
 
@@ -284,6 +325,7 @@ Encrypt-only options:
 | Flag | Meaning |
 |------|---------|
 | `encrypt <pub> <file> [out]` | Third positional arg overrides the output path. |
+| `--classic` | Allow a plain Ed25519 or RSA key, **without** quantum protection (refused by default). Output: `<input>.pkcrypt`, with a warning. |
 | `--skip-large` | When encrypting a folder, leave out files too large for its ZIP archive instead of failing; each is named in a warning (see [Encrypting folders](#encrypting-folders)). Flags may go anywhere on the command line. |
 
 Decrypt-only options:
@@ -306,7 +348,7 @@ Exit codes (the same in both implementations):
 ### Encrypting folders
 
 Give `encrypt` a folder instead of a file and its contents are packed into a ZIP
-archive, compressed, and encrypted as a single `.pkcrypt`. Decrypting it recreates
+archive, compressed, and encrypted as a single `.pqc` file. Decrypting it recreates
 the folder. Both implementations do this and read each other's output.
 
 - **What's included:** every regular file and folder (including empty ones), with
@@ -321,10 +363,10 @@ the folder. Both implementations do this and read each other's output.
   Encrypt a large file **on its own**: single files have no size limit.
 
   ```bash
-  pkcrypt encrypt --skip-large ~/.ssh/id_ed25519.pub T10Restore     # folder minus the big .bak
-  pkcrypt encrypt ~/.ssh/id_ed25519.pub T10Restore/backups/db.bak ~/db.bak.pkcrypt
+  pkcrypt encrypt --skip-large ~/.ssh/id_ed25519.pqpub T10Restore     # folder minus the big .bak
+  pkcrypt encrypt ~/.ssh/id_ed25519.pqpub T10Restore/backups/db.bak ~/db.bak.pqc
   ```
-- **The output can live inside the folder** (e.g. `pkcrypt encrypt key.pub . out.pkcrypt`):
+- **The output can live inside the folder** (e.g. `pkcrypt encrypt key.pqpub . out.pqc`):
   the container being written is recognised by device and inode and never packed into itself.
 - **What's restored:** contents, folder structure, and modification times. Files are
   created `0600` (`0700` if they were owner-executable), folders `0700`: decrypted
@@ -404,31 +446,26 @@ pkcrypt decrypt --salvage ~/.ssh/id_ed25519 photos.pkcrypt
 ### Post-quantum protection (`pq-pubkey`)
 
 Plain Ed25519 and RSA files can be opened by a large enough quantum computer
-(see the [threat model](#what-pkcrypt-does-not-protect-against)), and
-`pkcrypt encrypt` warns every time you use one. For post-quantum protection the
-recipient runs this **once** with their Ed25519 key:
+(see the [threat model](#what-pkcrypt-does-not-protect-against)), so PKCrypt
+encrypts quantum-safe by default:
 
-```bash
-pkcrypt pq-pubkey ~/.ssh/id_ed25519            # add --passphrase for a protected key
-# -> ~/.ssh/id_ed25519.pqpub   (one line, public, nothing secret)
-```
+| You pass `encrypt`… | Result |
+|---------------------|--------|
+| a `.pqpub` key | Quantum-safe `.pqc` file. |
+| an Ed25519 `.pub` with its `.pqpub` beside it | Same: the `.pqpub` is used automatically (it must belong to the same key). |
+| an Ed25519 `.pub` with no `.pqpub` | **Refused**, with setup steps for the recipient. `--classic` makes a non-quantum-safe `.pkcrypt` file. |
+| an RSA `.pub` | **Refused** (RSA cannot be made quantum-safe). `--classic` makes a `.pkcrypt` file. |
 
-They share `id_ed25519.pqpub` instead of `id_ed25519.pub`. Senders encrypt to it
-exactly as before, and the recipient decrypts with the **same private key**:
+Decryption always uses the same OpenSSH private key and reads the file type from
+its header, so a renamed file still decrypts.
 
-```bash
-pkcrypt encrypt alice_id_ed25519.pqpub report.pdf      # no quantum warning
-pkcrypt decrypt ~/.ssh/id_ed25519 report.pdf.pkcrypt
-```
-
-- The `.pqpub` file can always be recreated from the private key: it is derived,
-  not random, and both implementations produce it byte for byte.
-- It needs an **Ed25519** key. RSA keys cannot be upgraded; make an Ed25519 key
-  with `ssh-keygen -t ed25519`.
+- The `.pqpub` is derived, not random: remaking it from the same private key
+  gives the identical file, in either implementation.
+- It needs an **Ed25519** key; make one with `ssh-keygen -t ed25519`.
 - It needs ML-KEM support: Python's `cryptography` with the `mlkem` module (49.0
   is tested), and for the C++ binary **OpenSSL 3.5 or later**. Older builds still
-  handle every other key type and say so clearly when asked for this one.
-- The Swift engine and the CryptFile Mac app do not read hybrid files yet.
+  handle `--classic` and say clearly why quantum-safe mode is unavailable.
+- The Swift engine and the CryptFile Mac app do not read `.pqc` files yet.
 
 ---
 
